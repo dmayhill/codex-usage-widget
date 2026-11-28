@@ -4,6 +4,7 @@ import re
 import socket
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ class VersionContractTests(unittest.TestCase):
 
     def test_version_label_text_is_exact_and_derived_from_runtime_version(self):
         self.assertEqual(widget.VERSION_LABEL_TEXT, f"v {widget.APP_VERSION}")
-        self.assertEqual(widget.VERSION_LABEL_TEXT, "v 1.0.0")
+        self.assertEqual(widget.VERSION_LABEL_TEXT, "v 1.0.1")
 
 
 class StatePersistenceTests(unittest.TestCase):
@@ -277,6 +278,22 @@ class FocusDetectionTests(unittest.TestCase):
 
 
 class UsageNormalizationTests(unittest.TestCase):
+    def test_next_day_reset_shows_time_for_5h_and_date_for_weekly(self):
+        reset = (datetime.now() + timedelta(days=1)).replace(hour=0, minute=30, second=0, microsecond=0)
+        for value in (reset.astimezone().isoformat(), reset.timestamp(), int(reset.timestamp() * 1000)):
+            for nested in (False, True):
+                with self.subTest(value=value, nested=nested):
+                    if nested:
+                        data = {"limits": [{"window": "5h", "pct": 25, "resets_at": value}]}
+                    else:
+                        data = {"5h": {"pct": 25, "resets_at": value}}
+                    data["7d"] = {"pct": 75, "resets_at": value}
+
+                    usage = widget.normalize_usage(data)
+
+                    self.assertEqual(usage["session_reset"], "12:30 AM")
+                    self.assertEqual(usage["weekly_reset"], reset.strftime("%b %d").replace(" 0", " "))
+
     def test_utilization_is_shown_as_remaining_usage(self):
         usage = widget.normalize_usage(
             {

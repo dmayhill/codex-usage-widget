@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 REFRESH_SECONDS = 5 * 60
 REFRESH_RETRY_SECONDS = 3
 VISIBILITY_CHECK_MS = 250
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 VERSION_LABEL_TEXT = f"v {APP_VERSION}"
 # The Microsoft Store app's foreground process is not reliably observable.
 # CODEX_WINDOW_TITLE_PATTERNS provides the constrained fallback needed for it.
@@ -526,15 +526,14 @@ def find_percent(value):
     return parse_percent(value)
 
 
-def format_reset(value):
+def format_reset(value, *, always_show_time=False):
     if value is None:
         return "--"
     if isinstance(value, (int, float)):
         timestamp = value / 1000 if value > 10_000_000_000 else value
         try:
             reset = datetime.fromtimestamp(timestamp)
-            now = datetime.now()
-            if reset.date() == now.date():
+            if always_show_time or reset.date() == datetime.now().date():
                 return reset.strftime("%I:%M %p").lstrip("0")
             return reset.strftime("%b %d").replace(" 0", " ")
         except (OSError, ValueError):
@@ -545,8 +544,7 @@ def format_reset(value):
             return "--"
         try:
             parsed = datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone()
-            now = datetime.now().astimezone()
-            if parsed.date() == now.date():
+            if always_show_time or parsed.date() == datetime.now().date():
                 return parsed.strftime("%I:%M %p").lstrip("0")
             return parsed.strftime("%b %d").replace(" 0", " ")
         except ValueError:
@@ -564,7 +562,7 @@ def format_reset(value):
             "resets",
             "window_reset",
         ):
-            reset = format_reset(value.get(key))
+            reset = format_reset(value.get(key), always_show_time=always_show_time)
             if reset != "--":
                 return reset
     return "--"
@@ -589,7 +587,7 @@ def score_window(obj, labels):
     return sum(1 for label in labels if label in blob)
 
 
-def pick_window(data, labels):
+def pick_window(data, labels, *, always_show_time=False):
     candidates = [item for item in walk(data) if isinstance(item, dict)]
     candidates.sort(key=lambda item: score_window(item, labels), reverse=True)
     for item in candidates:
@@ -597,7 +595,7 @@ def pick_window(data, labels):
             continue
         percent = find_percent(item)
         if percent is not None:
-            return percent, format_reset(item)
+            return percent, format_reset(item, always_show_time=always_show_time)
     return None, "--"
 
 
@@ -606,10 +604,12 @@ def normalize_usage(data):
         for key in ("primary_window", "primary", "session", "five_hour", "5h"):
             if key in data:
                 session_percent = find_percent(data[key])
-                session_reset = format_reset(data[key])
+                session_reset = format_reset(data[key], always_show_time=True)
                 break
         else:
-            session_percent, session_reset = pick_window(data, ("5h", "5-hour", "session", "primary"))
+            session_percent, session_reset = pick_window(
+                data, ("5h", "5-hour", "session", "primary"), always_show_time=True
+            )
 
         for key in ("secondary_window", "secondary", "weekly", "week", "7d"):
             if key in data:

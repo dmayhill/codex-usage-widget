@@ -1,9 +1,7 @@
 # Architecture
 
-This document describes the v1.0.0 Codex Usage Widget repository.
-
-The runtime version contract is `APP_VERSION = "1.0.0"`. The header displays the exact label `v 1.0.0` in small, muted
-text immediately to the left of the existing `x` close button.
+The runtime `APP_VERSION` matches the version in `pyproject.toml`. The header displays `v` followed by the version
+in small, muted text immediately to the left of the `x` close button.
 
 ## High-level design
 

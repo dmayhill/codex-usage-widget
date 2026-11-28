@@ -2,8 +2,8 @@
 
 A small Windows widget that keeps Codex usage visible while you work.
 
-This is the `v1.0.0` release. The widget displays the visible version label
-`v 1.0.0` in small, muted text immediately to the left of the `x` close button.
+The widget displays its current version, `v 1.0.1`, in small, muted text
+immediately to the left of the `x` close button.
 
 It shows Codex-style remaining usage for:
 
