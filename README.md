@@ -2,7 +2,7 @@
 
 A small Windows widget that keeps Codex and Antigravity usage visible while you work.
 
-The widget displays its current version, `v 1.1.0`, in small, muted text
+The widget displays its current version, `v 1.1.1`, in small, muted text
 immediately to the left of the `x` close button.
 
 It shows a stacked, color-coded dual-provider layout with **Codex** (green accent, `#4ade80`) on top and **Antigravity** (blue accent, `#60a5fa`) below, displaying remaining usage for:
@@ -13,7 +13,9 @@ It shows a stacked, color-coded dual-provider layout with **Codex** (green accen
 - reset time/date
 - last refresh time (with independent per-provider error handling)
 
-The widget is always on top, remembers its position, refreshes every 5 minutes, and hides when Codex, ChatGPT desktop, or Antigravity is not the focused app.
+For Antigravity, the widget checks the signed-in CLI's status line for the plan at most once every 24 hours, including across widget restarts. It stores the last known plan locally and can display it while a new check is pending. Quotas refresh separately.
+
+The widget is always on top, remembers its position and display preferences, refreshes on a configurable universal interval (5 minutes by default), and hides when Codex, ChatGPT desktop, or Antigravity is not the focused app. It emphasizes the focused provider, with a one-click way to expand or hide the other provider.
 
 ## Screenshot
 
@@ -124,7 +126,10 @@ The widget is configured to:
 - clamp restored positions to the current monitor work area
 - preserve the last known good position separately from the most recent attempt
 - fall back to a centered position when no valid saved location exists
-- refresh both providers concurrently every 5 minutes, isolating errors per provider
+- refresh both providers concurrently on the configured interval (5 minutes by default), isolating errors per provider
+- emphasize the focused provider and let you expand the other provider until focus changes
+- open a centered settings window with Display, Focus, Colors, and About pages
+- save settings alongside the local widget position; changes apply when you choose **Save**, and **Cancel** discards them
 - hide for 20 seconds when you right-click it, so you can click whatever is behind it
 
 The most useful switches live near the top of `codex_usage_widget.py`:
@@ -160,8 +165,10 @@ packaged run: %LOCALAPPDATA%\CodexUsageWidget\codex_usage_widget_state.json
 ```
 
 Source runs keep the state file beside `codex_usage_widget.py`. Packaged runs keep it in the per-user local
-application-data directory. If a packaged executable finds the old state file beside the executable, it migrates that
-state to the local-application-data path. State files are machine-local and intentionally ignored by Git.
+application-data directory. The same file stores display preferences for provider visibility, 5h/weekly rows, accent
+colors, and focus-aware collapsing. If a packaged executable finds the old state file beside the executable, it migrates
+that state to the local-application-data path. Older geometry-only state files keep working with the default settings.
+State files are machine-local and intentionally ignored by Git.
 
 When startup, state persistence, or usage refresh fails, the widget writes bounded diagnostics beside the active state
 file:
@@ -203,8 +210,8 @@ PyInstaller spec files remain local build outputs and are ignored by Git.
 
 ## Validation
 
-Focused automated tests cover usage normalization, state migration and validation, diagnostics, focus detection, and
-launcher/packaging assumptions. Run them from the repository root with:
+Focused automated tests cover usage normalization, state migration and validation, diagnostics, provider focus detection
+and display behavior, settings persistence, and launcher/packaging assumptions. Run them from the repository root with:
 
 ```powershell
 python -m pytest -q

@@ -2,6 +2,7 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Entry = Join-Path $Root "codex_usage_widget.py"
+$ChangeLog = Join-Path $Root "docs\Changelog.md"
 $VersionFile = Join-Path $PSScriptRoot "dependency-versions.ps1"
 
 if (-not (Test-Path -LiteralPath $VersionFile)) {
@@ -30,7 +31,7 @@ if (Get-Command uvx -ErrorAction SilentlyContinue) {
     exit 1
 }
 
-& $Runner @RunnerArguments --noconfirm --onefile --windowed --name CodexUsageWidget $Entry
+& $Runner @RunnerArguments --noconfirm --onefile --windowed --name CodexUsageWidget --add-data "$ChangeLog;docs" $Entry
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller $PyInstallerVersion build failed."
 }

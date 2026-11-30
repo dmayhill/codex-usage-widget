@@ -1,10 +1,12 @@
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import logging
 import math
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -19,14 +21,14 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from re import match
-from tkinter import BOTH, NW, Button, Canvas, Label, TclError, Tk
+from tkinter import BOTH, NW, BooleanVar, Button, Canvas, Checkbutton, Entry, Frame, Label, StringVar, TclError, Tk, Toplevel, colorchooser
 from urllib.parse import urlsplit
 
 
 REFRESH_SECONDS = 5 * 60
 REFRESH_RETRY_SECONDS = 3
 VISIBILITY_CHECK_MS = 250
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 VERSION_LABEL_TEXT = f"v {APP_VERSION}"
 # Microsoft Store apps' foreground processes are not always observable.
 # TARGET_WINDOW_TITLE_PATTERNS provides the constrained fallback needed for them.
@@ -86,6 +88,8 @@ USAGE_COMMAND_NAME = "codex-cli-usage"
 ANTIGRAVITY_COMMAND_NAME = "agy"
 ANTIGRAVITY_COMMAND_ARGS = ("-p", "/usage", "--output-format", "json")
 ANTIGRAVITY_TIMEOUT_SECONDS = 20
+ANTIGRAVITY_PLAN_CHECK_SECONDS = 24 * 60 * 60
+ANTIGRAVITY_PLAN_TIMEOUT_SECONDS = 15
 ANTIGRAVITY_CACHE_PATH = Path.home() / ".gemini" / "antigravity" / "usage-limits.json"
 INSTANCE_MUTEX_NAME = r"Local\CodexUsageWidget"
 ERROR_ALREADY_EXISTS = 183
@@ -227,17 +231,28 @@ def cursor_position():
 def target_app_has_focus():
     if not SHOW_ONLY_WHEN_CODEX_FOCUSED:
         return True
+    return focused_provider() is not None
+
+
+def focused_provider():
+    """Return the tracked provider for the foreground window, if any."""
     title = (active_window_title() or "").strip().lower()
-    if any(match(pattern, title) for pattern in TARGET_WINDOW_TITLE_PATTERNS):
-        return True
+    if any(match(pattern, title) for pattern in ANTIGRAVITY_WINDOW_TITLE_PATTERNS):
+        return "antigravity"
+    if any(match(pattern, title) for pattern in CODEX_WINDOW_TITLE_PATTERNS + CHATGPT_WINDOW_TITLE_PATTERNS):
+        return "codex"
 
     try:
         process_path = (active_process_path() or "").lower()
     except OSError:
-        return False
+        return None
 
     process_name = Path(process_path).name
-    return process_name in TARGET_PROCESS_NAMES
+    if process_name == "antigravity.exe":
+        return "antigravity"
+    if process_name in {"codex.exe", "chatgpt.exe"}:
+        return "codex"
+    return None
 
 
 def codex_has_focus():
@@ -384,6 +399,84 @@ def state_with_geometry(state, geometry, include_last_good=False):
     return payload
 
 
+def default_settings():
+    return {
+        "auto_focus_view": True,
+        "refresh_interval_minutes": 5,
+        "providers": {
+            "codex": {"enabled": True, "show_5h": True, "show_weekly": True, "accent": CODEX_ACCENT},
+            "antigravity": {
+                "enabled": True,
+                "show_5h": True,
+                "show_weekly": True,
+                "accent": ANTIGRAVITY_ACCENT,
+            },
+        },
+    }
+
+
+def normalize_settings(value):
+    """Return a validated settings object, falling back per field to defaults."""
+    defaults = default_settings()
+    if not isinstance(value, dict):
+        return defaults
+    result = {"auto_focus_view": value.get("auto_focus_view", defaults["auto_focus_view"])}
+    if not isinstance(result["auto_focus_view"], bool):
+        result["auto_focus_view"] = defaults["auto_focus_view"]
+    interval = value.get("refresh_interval_minutes", defaults["refresh_interval_minutes"])
+    if isinstance(interval, bool) or not isinstance(interval, int) or not 1 <= interval <= 10000:
+        interval = defaults["refresh_interval_minutes"]
+    result["refresh_interval_minutes"] = interval
+    result["providers"] = {}
+    raw_providers = value.get("providers")
+    if not isinstance(raw_providers, dict):
+        raw_providers = {}
+    for provider, provider_defaults in defaults["providers"].items():
+        raw = raw_providers.get(provider)
+        if not isinstance(raw, dict):
+            raw = {}
+        normalized = {}
+        for key in ("enabled", "show_5h", "show_weekly"):
+            normalized[key] = raw.get(key, provider_defaults[key])
+            if not isinstance(normalized[key], bool):
+                normalized[key] = provider_defaults[key]
+        accent = raw.get("accent", provider_defaults["accent"])
+        if not isinstance(accent, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", accent):
+            accent = provider_defaults["accent"]
+        normalized["accent"] = accent.lower()
+        result["providers"][provider] = normalized
+    return result
+
+
+def settings_from_state(state):
+    return normalize_settings(state.get("settings") if isinstance(state, dict) else None)
+
+
+def state_with_settings(state, settings):
+    payload = dict(state) if isinstance(state, dict) else {}
+    payload["settings"] = normalize_settings(settings)
+    return payload
+
+
+def save_settings(settings):
+    return save_state(state_with_settings(load_state(), settings))
+
+
+def display_plan(settings, focused_provider_name, expanded_provider):
+    normalized = normalize_settings(settings)
+    providers = normalized["providers"]
+    enabled = [name for name in ("codex", "antigravity") if providers[name]["enabled"]]
+    collapsed = None
+    if (
+        normalized["auto_focus_view"]
+        and focused_provider_name in enabled
+        and len(enabled) == 2
+        and expanded_provider is None
+    ):
+        collapsed = "antigravity" if focused_provider_name == "codex" else "codex"
+    return {"enabled": enabled, "collapsed": collapsed}
+
+
 def default_work_area():
     if sys.platform != "win32" or user32 is None:
         return 0, 0, BASE_SCREEN_WIDTH, BASE_HEIGHT * 3
@@ -450,7 +543,11 @@ def centered_geometry(width, height, work_area):
 
 
 def rounded_rect(canvas, x1, y1, x2, y2, radius, **kwargs):
-    points = [
+    return canvas.create_polygon(rounded_rect_points(x1, y1, x2, y2, radius), smooth=True, **kwargs)
+
+
+def rounded_rect_points(x1, y1, x2, y2, radius):
+    return [
         x1 + radius,
         y1,
         x2 - radius,
@@ -476,7 +573,6 @@ def rounded_rect(canvas, x1, y1, x2, y2, radius, **kwargs):
         x1,
         y1,
     ]
-    return canvas.create_polygon(points, smooth=True, **kwargs)
 
 
 def parse_percent(value, *, fraction=False):
@@ -1026,6 +1122,88 @@ def load_antigravity_usage():
     )
 
 
+def clean_antigravity_plan(value):
+    if isinstance(value, str):
+        value = value.strip()
+        if re.fullmatch(r"[\w .+&()/–-]{1,80}", value):
+            return value
+    return ""
+
+
+def read_antigravity_plan(stop):
+    """Read the optional status-line tier in a session with no model prompt."""
+    if sys.platform != "win32" or stop.is_set():
+        return ""
+    command = find_antigravity_command()
+    if not command or not (Path.home() / ".gemini" / "antigravity-cli" / "settings.json").is_file():
+        return ""
+
+    # cmd.exe can misparse quoted paths in status-line commands. Encode the
+    # fixed script and use the session's working directory for its output.
+    script = r"""
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$tier = $payload.plan_tier
+if ($tier -is [string] -and $tier.Trim() -match '^[\w .+&()/–-]{1,80}$') {
+    $result = Join-Path (Get-Location) 'plan.txt'
+    $pending = Join-Path (Get-Location) 'plan.tmp'
+    if (-not [IO.File]::Exists($result)) {
+        [IO.File]::WriteAllText($pending, $tier.Trim())
+        [IO.File]::Move($pending, $result)
+    }
+}
+"""
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    temporary = tempfile.TemporaryDirectory(prefix="codex-widget-plan-")
+    try:
+        workspace = Path(temporary.name)
+        settings_path = workspace / "settings.json"
+        settings_path.write_text(json.dumps({
+            "trustedWorkspaces": [str(workspace)],
+            "notifications": False,
+            "title": {"enabled": False},
+            "statusLine": {
+                "type": "command",
+                "enabled": True,
+                "command": f"powershell.exe -NoProfile -EncodedCommand {encoded}",
+            },
+        }), encoding="utf-8")
+        result_path = workspace / "plan.txt"
+        with subprocess.Popen(
+            [command, "--settings", str(settings_path), "--log-file", str(workspace / "agy.log")],
+            cwd=workspace,
+            env=usage_process_environment(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+        ) as process:
+            try:
+                # EOF lets the CLI initialize with redirected stdin.
+                process.stdin.close()
+                deadline = time.monotonic() + ANTIGRAVITY_PLAN_TIMEOUT_SECONDS
+                while not stop.is_set():
+                    if result_path.is_file():
+                        return clean_antigravity_plan(result_path.read_text(encoding="utf-8"))
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        break
+                    stop.wait(0.2)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    finally:
+        try:
+            temporary.cleanup()
+        except PermissionError:
+            # The status-line shell can briefly hold its working directory
+            # open after the CLI and hook have handed off the result.
+            time.sleep(0.5)
+            try:
+                temporary.cleanup()
+            except OSError as exc:
+                write_diagnostic("antigravity_plan_cleanup", exc, (workspace,))
+    return ""
+
+
 def load_all_usage():
     """Load Codex and Antigravity usage concurrently with per-provider error isolation."""
     providers = (
@@ -1066,9 +1244,30 @@ class UsageWidget:
             self.root.configure(bg=BG)
 
         self.drag_handles = []
+        self.canvas_items = {}
+        state = load_state()
+        self.settings = settings_from_state(state)
+        plan_cache = state.get("antigravity_plan_cache") if isinstance(state, dict) else None
+        plan_cache = plan_cache if isinstance(plan_cache, dict) else {}
+        self.cached_antigravity_plan = clean_antigravity_plan(plan_cache.get("name"))
+        checked_at = plan_cache.get("checked_at")
+        self.antigravity_plan_checked_at = (
+            checked_at if type(checked_at) in (int, float) and 0 <= checked_at <= time.time() else 0
+        )
+        self.antigravity_plan_timer = None
+        self.antigravity_plan_stop = threading.Event()
+        self.settings_window = None
+        self.refresh_interval_var = None
+        self.settings_preview_labels = {}
+        self.settings_preview_rows = {}
+        self.settings_preview_names = {}
+        self.last_focused_provider = None
+        self.expanded_provider = None
         self.canvas = Canvas(self.root, width=self.width, height=self.height, bg=self.transparent, highlightthickness=0)
         self.canvas.pack(fill=BOTH, expand=True)
-        rounded_rect(self.canvas, 1, 1, self.width - 2, self.height - 2, self.s(18), fill=PANEL, outline=BORDER, width=1)
+        self.background_item = rounded_rect(
+            self.canvas, 1, 1, self.width - 2, self.height - 2, self.s(18), fill=PANEL, outline=BORDER, width=1
+        )
 
         self.title = self.make_label("Usage Limits", 22, 16, font=self.font(13, "bold"))
         self.version_label = Label(
@@ -1101,45 +1300,67 @@ class UsageWidget:
         )
         self.canvas.create_window(self.width - self.s(28), self.s(20), window=self.close_button, width=self.s(22), height=self.s(22))
 
-        self.canvas.create_rectangle(self.s(18), self.s(52), self.s(22), self.s(132), fill=CODEX_ACCENT, outline="")
-        self.make_label("Codex", 32, 48, font=self.font(10, "bold"), fg=CODEX_ACCENT)
+        self.codex_accent_bar = self.canvas.create_rectangle(
+            self.s(18), self.s(52), self.s(22), self.s(132), fill=self.settings["providers"]["codex"]["accent"], outline=""
+        )
+        self.codex_title = self.make_label("Codex", 32, 48, font=self.font(10, "bold"), fg=self.settings["providers"]["codex"]["accent"])
         self.codex_plan = self.make_label("", 115, 49, font=self.font(9), fg=MUTED)
         self.plan = self.codex_plan
 
-        self.make_label("5h", 36, 74, font=self.font(11, "bold"))
-        self.session_percent = self.make_label("--", 242, 74, font=self.font(11, "bold"), fg=CODEX_ACCENT, anchor="e", width=4)
+        self.codex_session_name = self.make_label("5h", 40, 74, font=self.font(11, "bold"))
+        self.usage_bars = {}
+        for row, y in (("5h", 77), ("weekly", 107)):
+            self.usage_bars[("codex", row)] = (
+                self.canvas.create_rectangle(self.s(116), self.s(y), self.s(232), self.s(y + 8), fill=DIVIDER, outline=""),
+                self.canvas.create_rectangle(self.s(116), self.s(y), self.s(116), self.s(y + 8), fill=self.settings["providers"]["codex"]["accent"], outline=""),
+            )
+        self.session_percent = self.make_label("--", 242, 74, font=self.font(11, "bold"), fg=self.settings["providers"]["codex"]["accent"], anchor="e", width=4)
         self.session_reset = self.make_label("--", 290, 74, font=self.font(10), fg=MUTED, anchor="w", width=8)
 
-        self.make_label("Weekly", 36, 104, font=self.font(11, "bold"))
-        self.weekly_percent = self.make_label("--", 242, 104, font=self.font(11, "bold"), fg=CODEX_ACCENT, anchor="e", width=4)
+        self.codex_weekly_name = self.make_label("Weekly", 40, 104, font=self.font(11, "bold"))
+        self.weekly_percent = self.make_label("--", 242, 104, font=self.font(11, "bold"), fg=self.settings["providers"]["codex"]["accent"], anchor="e", width=4)
         self.weekly_reset = self.make_label("--", 290, 104, font=self.font(10), fg=MUTED, anchor="w", width=8)
 
-        self.canvas.create_line(self.s(20), self.s(146), self.width - self.s(20), self.s(146), fill=DIVIDER, width=1)
+        self.disabled_message = self.make_label("Usage display disabled", 22, 80, font=self.font(10), fg=MUTED)
+        self.canvas.itemconfigure(self.canvas_items[self.disabled_message], state="hidden")
 
-        self.canvas.create_rectangle(self.s(18), self.s(160), self.s(22), self.s(240), fill=ANTIGRAVITY_ACCENT, outline="")
-        self.make_label("Antigravity", 32, 156, font=self.font(10, "bold"), fg=ANTIGRAVITY_ACCENT)
-        self.antigravity_plan = self.make_label("", 140, 157, font=self.font(9), fg=MUTED)
+        self.provider_divider = self.canvas.create_line(
+            self.s(20), self.s(146), self.width - self.s(20), self.s(146), fill=DIVIDER, width=1
+        )
 
-        self.make_label("5h", 36, 182, font=self.font(11, "bold"))
+        self.antigravity_accent_bar = self.canvas.create_rectangle(
+            self.s(18), self.s(160), self.s(22), self.s(240), fill=self.settings["providers"]["antigravity"]["accent"], outline=""
+        )
+        self.antigravity_title = self.make_label(
+            "Antigravity", 32, 156, font=self.font(10, "bold"), fg=self.settings["providers"]["antigravity"]["accent"]
+        )
+        self.antigravity_plan = self.make_label(self.cached_antigravity_plan, 140, 157, font=self.font(9), fg=MUTED)
+
+        self.antigravity_session_name = self.make_label("5h", 40, 182, font=self.font(11, "bold"))
+        for row, y in (("5h", 185), ("weekly", 215)):
+            self.usage_bars[("antigravity", row)] = (
+                self.canvas.create_rectangle(self.s(116), self.s(y), self.s(232), self.s(y + 8), fill=DIVIDER, outline=""),
+                self.canvas.create_rectangle(self.s(116), self.s(y), self.s(116), self.s(y + 8), fill=self.settings["providers"]["antigravity"]["accent"], outline=""),
+            )
         self.antigravity_session_percent = self.make_label(
-            "--", 242, 182, font=self.font(11, "bold"), fg=ANTIGRAVITY_ACCENT, anchor="e", width=4
+            "--", 242, 182, font=self.font(11, "bold"), fg=self.settings["providers"]["antigravity"]["accent"], anchor="e", width=4
         )
         self.antigravity_session_reset = self.make_label("--", 290, 182, font=self.font(10), fg=MUTED, anchor="w", width=8)
 
-        self.make_label("Weekly", 36, 212, font=self.font(11, "bold"))
+        self.antigravity_weekly_name = self.make_label("Weekly", 40, 212, font=self.font(11, "bold"))
         self.antigravity_weekly_percent = self.make_label(
-            "--", 242, 212, font=self.font(11, "bold"), fg=ANTIGRAVITY_ACCENT, anchor="e", width=4
+            "--", 242, 212, font=self.font(11, "bold"), fg=self.settings["providers"]["antigravity"]["accent"], anchor="e", width=4
         )
         self.antigravity_weekly_reset = self.make_label("--", 290, 212, font=self.font(10), fg=MUTED, anchor="w", width=8)
 
         self.status = self.make_label("Loading...", 22, 258, font=self.font(8), fg=MUTED)
         self.status.configure(wraplength=self.s(155), justify="left")
-        self.hint = self.make_label("Right-click\nto hide 20s", 210, 256, font=self.font(8), fg=MUTED)
-        self.hint.configure(justify="center", wraplength=self.s(62))
+        self.hint = self.make_label("Right Click\nTo Hide 20s", 192, 256, font=self.font(8), fg=MUTED)
+        self.hint.configure(justify="center", wraplength=self.s(72))
 
         self.refresh_button = Button(
             self.root,
-            text="refresh",
+            text="Refresh",
             bd=0,
             highlightthickness=0,
             bg=PANEL,
@@ -1149,13 +1370,51 @@ class UsageWidget:
             command=self.refresh_async,
             font=self.font(8),
         )
-        self.canvas.create_window(self.width - self.s(58), self.s(272), window=self.refresh_button, width=self.s(60), height=self.s(22))
+        self.refresh_button_item = self.canvas.create_window(
+            self.width - self.s(58), self.s(272), window=self.refresh_button, width=self.s(60), height=self.s(22)
+        )
+        self.canvas_items[self.refresh_button] = self.refresh_button_item
+        self.settings_button = Button(
+            self.root,
+            text="Settings",
+            bd=0,
+            highlightthickness=0,
+            bg=PANEL,
+            fg=MUTED,
+            activebackground=PANEL,
+            activeforeground=TEXT,
+            command=self.open_settings_window,
+            font=self.font(8),
+        )
+        self.settings_button_item = self.canvas.create_window(
+            self.width - self.s(120), self.s(272), window=self.settings_button, width=self.s(64), height=self.s(22)
+        )
+        self.provider_toggle_buttons = {}
+        for provider, text in (("codex", "Show"), ("antigravity", "Show")):
+            button = Button(
+                self.root,
+                text=text,
+                bd=0,
+                highlightthickness=0,
+                bg=PANEL,
+                fg=MUTED,
+                activebackground=PANEL,
+                activeforeground=TEXT,
+                command=lambda name=provider: self.toggle_provider_expansion(name),
+                font=self.font(8),
+            )
+            self.provider_toggle_buttons[provider] = button
+            self.canvas_items[button] = self.canvas.create_window(
+                self.width - self.s(56), self.s(48), window=button, width=self.s(48), height=self.s(20), state="hidden"
+            )
 
         self.drag_x = 0
         self.drag_y = 0
         self.drag_offset_x = 0
         self.drag_offset_y = 0
         self.dragging = False
+        self.position_x = getattr(self, "position_x", 0)
+        self.position_y = getattr(self, "position_y", 0)
         self.hidden_for_hover = False
         self.hidden_until = 0
         self.last_bounds = None
@@ -1169,6 +1428,27 @@ class UsageWidget:
             self.bind_drag_handle(handle)
         self.root.bind_all("<ButtonPress-3>", self.hide_temporarily)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.provider_widgets = {
+            "codex": {
+                "title": self.codex_title,
+                "plan": self.codex_plan,
+                "accent_bar": self.codex_accent_bar,
+                "rows": {
+                    "5h": (self.codex_session_name, self.session_percent, self.session_reset),
+                    "weekly": (self.codex_weekly_name, self.weekly_percent, self.weekly_reset),
+                },
+            },
+            "antigravity": {
+                "title": self.antigravity_title,
+                "plan": self.antigravity_plan,
+                "accent_bar": self.antigravity_accent_bar,
+                "rows": {
+                    "5h": (self.antigravity_session_name, self.antigravity_session_percent, self.antigravity_session_reset),
+                    "weekly": (self.antigravity_weekly_name, self.antigravity_weekly_percent, self.antigravity_weekly_reset),
+                },
+            },
+        }
+        self.apply_display_settings()
 
     def display_scale(self):
         screen_width = self.root.winfo_screenwidth()
@@ -1206,14 +1486,444 @@ class UsageWidget:
             selected["scale"] = self.scale
 
         self.root.geometry(f"{self.width}x{self.height}+{selected['x']}+{selected['y']}")
+        self.position_x = selected["x"]
+        self.position_y = selected["y"]
         if isinstance(state, dict):
             save_state(state_with_geometry(state, selected, include_last_good=False))
 
     def make_label(self, text, x, y, font, fg=TEXT, anchor="w", width=0):
         label = Label(self.root, text=text, bg=PANEL, fg=fg, font=font, anchor=anchor, width=width)
-        self.canvas.create_window(self.s(x), self.s(y), window=label, anchor=NW)
+        self.canvas_items[label] = self.canvas.create_window(self.s(x), self.s(y), window=label, anchor=NW)
         self.drag_handles.append(label)
         return label
+
+    def _set_canvas_widget_visible(self, widget, visible):
+        item = self.canvas_items.get(widget)
+        if item is not None:
+            self.canvas.itemconfigure(item, state="normal" if visible else "hidden")
+
+    def toggle_provider_expansion(self, provider):
+        if self.expanded_provider == provider:
+            self.expanded_provider = None
+        else:
+            self.expanded_provider = provider
+        self.apply_display_settings()
+
+    def apply_display_settings(self):
+        if not hasattr(self, "provider_widgets"):
+            return
+        self.settings = normalize_settings(self.settings)
+        providers = self.settings["providers"]
+        plan = display_plan(self.settings, getattr(self, "last_focused_provider", None), self.expanded_provider)
+        enabled = plan["enabled"]
+        collapsed = plan["collapsed"]
+
+        top = self.s(48)
+        divider_visible = len(enabled) == 2
+        for provider in ("codex", "antigravity"):
+            parts = self.provider_widgets[provider]
+            prefs = providers[provider]
+            visible = provider in enabled
+            is_collapsed = visible and provider == collapsed
+            accent = prefs["accent"]
+            self.canvas.itemconfigure(parts["accent_bar"], fill=accent)
+            self.canvas.itemconfigure(parts["accent_bar"], state="normal" if visible else "hidden")
+            parts["title"].configure(fg=accent)
+            self.canvas.coords(self.canvas_items[parts["title"]], self.s(32), top)
+            plan_x = 115 if provider == "codex" else 140
+            self.canvas.coords(self.canvas_items[parts["plan"]], self.s(plan_x), top + self.s(1))
+            self._set_canvas_widget_visible(parts["title"], visible)
+            self._set_canvas_widget_visible(parts["plan"], visible and not is_collapsed)
+            self.canvas.coords(parts["accent_bar"], self.s(18), top + self.s(4), self.s(22), top + self.s(30 if is_collapsed else 82))
+
+            usage = self.last_codex_usage if provider == "codex" else self.last_antigravity_usage
+            usage = usage or {}
+
+            toggle = self.provider_toggle_buttons.get(provider)
+            can_toggle = (
+                self.settings["auto_focus_view"]
+                and len(enabled) == 2
+                and self.last_focused_provider in enabled
+                and provider != self.last_focused_provider
+            )
+            if toggle is not None:
+                toggle.configure(text="Show" if is_collapsed else "Hide")
+                item = self.canvas_items[toggle]
+                self.canvas.coords(item, self.width - self.s(56), top + self.s(10))
+                self.canvas.itemconfigure(item, state="normal" if can_toggle else "hidden")
+
+            row_order = ("5h", "weekly")
+            visible_rows = [] if is_collapsed or not visible else [
+                row for row, key in (("5h", "show_5h"), ("weekly", "show_weekly")) if prefs[key]
+            ]
+            row_y = top + self.s(26)
+            weekly_name_width = getattr(self.codex_weekly_name, "winfo_reqwidth", lambda: self.s(44))()
+            bar_left = self.s(40) + weekly_name_width + self.s(18)
+            bar_right = self.s(232)
+            bar_height = self.s(8)
+            for row in row_order:
+                labels = parts["rows"][row]
+                show = row in visible_rows
+                background_item, fill_item = self.usage_bars[(provider, row)]
+                percent = usage.get("session_percent" if row == "5h" else "weekly_percent")
+                visible_bar = show and percent is not None
+                for item in (background_item, fill_item):
+                    self.canvas.itemconfigure(item, state="normal" if visible_bar else "hidden")
+                if visible_bar:
+                    percent = max(0, min(100, float(percent)))
+                    percent_label_height = labels[1].winfo_reqheight()
+                    bar_top = row_y + (percent_label_height - bar_height) // 2
+                    bar_bottom = bar_top + bar_height
+                    filled_right = bar_left + (bar_right - bar_left) * percent / 100
+                    self.canvas.coords(background_item, bar_left, bar_top, bar_right, bar_bottom)
+                    self.canvas.coords(fill_item, bar_left, bar_top, filled_right, bar_bottom)
+                for label in labels:
+                    self._set_canvas_widget_visible(label, show)
+                    if show:
+                        self.canvas.coords(self.canvas_items[label], self.s(40 if label in (self.codex_session_name, self.codex_weekly_name, self.antigravity_session_name, self.antigravity_weekly_name) else 242 if label in (self.session_percent, self.weekly_percent, self.antigravity_session_percent, self.antigravity_weekly_percent) else 290), row_y)
+                        label.configure(fg=accent if label in (self.session_percent, self.weekly_percent, self.antigravity_session_percent, self.antigravity_weekly_percent) else MUTED if label in (self.session_reset, self.weekly_reset, self.antigravity_session_reset, self.antigravity_weekly_reset) else TEXT)
+                if show:
+                    row_y += self.s(30)
+
+            section_height = 28 if is_collapsed else max(28, 26 + max(0, len(visible_rows) - 1) * 30 + 24)
+            section_end = top + self.s(section_height)
+            if visible:
+                top = section_end
+                if divider_visible and provider == enabled[0]:
+                    divider_y = top + self.s(18)
+                    self.canvas.coords(self.provider_divider, self.s(20), divider_y, self.width - self.s(20), divider_y)
+                    self.canvas.itemconfigure(self.provider_divider, state="normal")
+                    top += self.s(28)
+
+        self.canvas.itemconfigure(self.provider_divider, state="normal" if divider_visible else "hidden")
+        has_provider = bool(enabled)
+        self._set_canvas_widget_visible(self.disabled_message, not has_provider)
+        content_bottom = top if has_provider else self.s(116)
+        if not has_provider:
+            self.canvas.coords(self.canvas_items[self.disabled_message], self.s(22), self.s(80))
+        footer_y = max(self.s(150), content_bottom + self.s(14))
+        self.canvas.coords(self.canvas_items[self.status], self.s(22), footer_y)
+        self.canvas.coords(self.canvas_items[self.hint], self.s(192), footer_y - self.s(2))
+        self.canvas.coords(self.settings_button_item, self.width - self.s(120), footer_y + self.s(14))
+        self.canvas.coords(self.refresh_button_item, self.width - self.s(58), footer_y + self.s(14))
+        ideal_height = footer_y + self.s(48)
+        if len(enabled) == 2 and collapsed is None and all(providers[name]["show_5h"] and providers[name]["show_weekly"] for name in enabled):
+            ideal_height = max(ideal_height, self.s(BASE_HEIGHT))
+        self.height = int(ideal_height)
+        self.canvas.configure(height=self.height)
+        self.canvas.coords(
+            self.background_item,
+            *rounded_rect_points(1, 1, self.width - 2, self.height - 2, self.s(18)),
+        )
+        x = getattr(self, "position_x", getattr(self.root, "winfo_x", lambda: 0)())
+        y = getattr(self, "position_y", getattr(self.root, "winfo_y", lambda: 0)())
+        self.root.geometry(f"{self.width}x{self.height}+{x}+{y}")
+
+    def _save_settings(self, settings):
+        candidate = normalize_settings(settings)
+        if not save_settings(candidate):
+            return False
+        was_enabled = self.settings["providers"]["antigravity"]["enabled"]
+        self.settings = candidate
+        self.apply_display_settings()
+        if not was_enabled and candidate["providers"]["antigravity"]["enabled"]:
+            self.schedule_antigravity_plan_check()
+        return True
+
+    def open_settings_window(self):
+        if self.settings_window is not None:
+            try:
+                self.settings_window.deiconify()
+                self.settings_window.lift()
+                return
+            except TclError:
+                self.settings_window = None
+
+        window = Toplevel(self.root)
+        self.settings_window = window
+        self.settings_draft = normalize_settings(self.settings)
+        window.title("Usage Widget Settings")
+        window.configure(bg=BG)
+        self.root.update_idletasks()
+        dialog_width, dialog_height = 760, 600
+        work_area = work_area_for_point((self.position_x + self.width // 2, self.position_y + self.height // 2))
+        left, top, right, bottom = work_area
+        dialog_x = max(left, min(right - dialog_width, self.position_x + (self.width - dialog_width) // 2))
+        dialog_y = max(top, min(bottom - dialog_height, self.position_y + (self.height - dialog_height) // 2))
+        window.geometry(f"{dialog_width}x{dialog_height}+{dialog_x}+{dialog_y}")
+        window.minsize(dialog_width, dialog_height)
+        window.transient(self.root)
+        window.attributes("-topmost", True)
+        window.protocol("WM_DELETE_WINDOW", self.cancel_settings)
+
+        outer = Frame(window, bg=BG)
+        outer.pack(fill="both", expand=True)
+        sidebar = Frame(outer, bg=PANEL, width=150)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        Label(sidebar, text="USAGE WIDGET", bg=PANEL, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16, pady=(18, 14))
+        self.settings_page = "Display"
+        self.settings_nav = {}
+        for name in ("Display", "Focus", "Colors", "About"):
+            button = Button(
+                sidebar,
+                text=name,
+                anchor="w",
+                bd=0,
+                padx=14,
+                pady=9,
+                bg=PANEL,
+                fg=TEXT,
+                activebackground="#3a3d42",
+                activeforeground=TEXT,
+                command=lambda page=name: self.show_settings_page(page),
+            )
+            button.pack(fill="x", padx=8, pady=2)
+            self.settings_nav[name] = button
+
+        content_wrap = Frame(outer, bg=BG)
+        content_wrap.pack(side="left", fill="both", expand=True)
+        footer = Frame(content_wrap, bg=BG)
+        footer.pack(side="bottom", fill="x", padx=18, pady=(4, 14))
+        self.reset_page_defaults_button = Button(footer, text="Reset Page Defaults", command=self.reset_settings_draft, bg=PANEL, fg=TEXT, activebackground="#3a3d42", bd=0, padx=11, pady=7)
+        self.reset_page_defaults_button.pack(side="left")
+        Button(footer, text="Cancel", command=self.cancel_settings, bg=PANEL, fg=TEXT, activebackground="#3a3d42", bd=0, padx=11, pady=7).pack(side="right", padx=(8, 0))
+        Button(footer, text="Save", command=self.commit_settings, bg=self.settings["providers"]["codex"]["accent"], fg=BG, activebackground=self.settings["providers"]["codex"]["accent"], bd=0, padx=14, pady=7).pack(side="right")
+        self.settings_content = Frame(content_wrap, bg=BG)
+        self.settings_content.pack(fill="both", expand=True, padx=18, pady=(16, 8))
+        self.show_settings_page("Display")
+
+    def _settings_label(self, parent, text, *, font_size=10, bold=False, color=TEXT, **kwargs):
+        font = ("Segoe UI", font_size, "bold") if bold else ("Segoe UI", font_size)
+        return Label(parent, text=text, bg=kwargs.pop("bg", BG), fg=color, font=font, **kwargs)
+
+    def _settings_check(self, parent, text, value, on_change, *, padx=0, pady=4):
+        variable = BooleanVar(master=self.settings_window, value=value)
+        control = Checkbutton(
+            parent,
+            text=text,
+            variable=variable,
+            command=lambda: on_change(variable.get()),
+            bg=parent.cget("bg"),
+            fg=TEXT,
+            activebackground=parent.cget("bg"),
+            activeforeground=TEXT,
+            selectcolor=BG,
+            highlightthickness=0,
+            bd=0,
+            anchor="w",
+        )
+        control.pack(anchor="w", fill="x", padx=padx, pady=pady)
+        return variable
+
+    def show_settings_page(self, page):
+        if self.settings_window is None:
+            return
+        self.settings_page = page
+        if page == "About":
+            self.reset_page_defaults_button.pack_forget()
+        else:
+            self.reset_page_defaults_button.pack(side="left")
+        for child in self.settings_content.winfo_children():
+            child.destroy()
+        for name, button in self.settings_nav.items():
+            button.configure(bg="#3a3d42" if name == page else PANEL, fg=TEXT if name == page else MUTED)
+        self.settings_preview_labels = {}
+        self.settings_preview_rows = {}
+        self.settings_preview_names = {}
+
+        heading = "About" if page == "About" else page + " Settings"
+        self._settings_label(self.settings_content, heading, font_size=17, bold=True).pack(anchor="w")
+        self._settings_label(self.settings_content, "Changes Are Applied When You Choose Save.", font_size=9, color=MUTED).pack(anchor="w", pady=(3, 12))
+
+        if page == "Display":
+            preview = Frame(self.settings_content, bg="#1d2022", highlightbackground=BORDER, highlightthickness=1, padx=12, pady=8)
+            preview.pack(fill="x", pady=(0, 10))
+            self._settings_label(preview, "WIDGET PREVIEW · CODEX ACTIVE", font_size=8, color=MUTED, bg="#1d2022").pack(anchor="w", pady=(0, 5))
+            for provider in ("codex", "antigravity"):
+                prefs = self.settings_draft["providers"][provider]
+                accent = prefs["accent"]
+                row = Frame(preview, bg="#1d2022")
+                row.pack(fill="x", pady=2)
+                name = "Codex" if provider == "codex" else "Antigravity"
+                name_label = self._settings_label(row, name, font_size=9, bold=True, color=accent, bg="#1d2022", width=11, anchor="w")
+                name_label.pack(side="left")
+                usage = self.last_codex_usage if provider == "codex" else self.last_antigravity_usage
+                usage = usage or {}
+                session = usage.get("session_percent")
+                weekly = usage.get("weekly_percent")
+                values = f"5h {session if session is not None else '--'}%    Weekly {weekly if weekly is not None else '--'}%"
+                preview_label = self._settings_label(row, values, font_size=9, color=TEXT, bg="#1d2022")
+                preview_label.pack(side="left")
+                self.settings_preview_labels[provider] = preview_label
+                self.settings_preview_rows[provider] = row
+                self.settings_preview_names[provider] = name_label
+
+            cards = Frame(self.settings_content, bg=BG)
+            cards.pack(fill="both", expand=True)
+            cards.grid_columnconfigure(0, weight=1, uniform="provider")
+            cards.grid_columnconfigure(1, weight=1, uniform="provider")
+            for column, provider in enumerate(("codex", "antigravity")):
+                prefs = self.settings_draft["providers"][provider]
+                accent = prefs["accent"]
+                name = "Codex" if provider == "codex" else "Antigravity"
+                card = Frame(cards, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, padx=10, pady=8)
+                card.grid(row=0, column=column, sticky="nsew", padx=(0, 5) if column == 0 else (5, 0))
+                head = Frame(card, bg=PANEL)
+                head.pack(fill="x")
+                self._settings_label(head, name, font_size=11, bold=True, color=accent, bg=PANEL).pack(side="left")
+                self._settings_check(card, "Show Provider", prefs["enabled"], lambda value, p=provider: self._change_draft(p, "enabled", value), pady=5)
+                self._settings_check(card, "Show 5h Limit", prefs["show_5h"], lambda value, p=provider: self._change_draft(p, "show_5h", value), pady=3)
+                self._settings_check(card, "Show Weekly Limit", prefs["show_weekly"], lambda value, p=provider: self._change_draft(p, "show_weekly", value), pady=3)
+            self._update_settings_preview()
+
+        elif page == "Focus":
+            card = Frame(self.settings_content, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=12)
+            card.pack(fill="x")
+            self._settings_check(
+                card,
+                "Emphasize The Provider In The Focused App",
+                self.settings_draft["auto_focus_view"],
+                lambda value: self._change_draft(None, "auto_focus_view", value),
+                pady=3,
+            )
+            self._settings_label(card, "The Other Provider Collapses To A Color-Coded Header. Expand It From The Widget; It Stays Open Until Focus Changes.", font_size=9, color=MUTED, wraplength=420, justify="left").pack(anchor="w", padx=(24, 0), pady=(6, 0))
+
+            interval_row = Frame(self.settings_content, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+            interval_row.pack(fill="x", pady=(10, 0))
+            self._settings_label(interval_row, "Refresh Usage Every (Minutes)", font_size=10, bold=True, bg=PANEL).pack(side="left")
+            self.refresh_interval_var = StringVar(master=self.settings_window, value=str(self.settings_draft["refresh_interval_minutes"]))
+            self.refresh_interval_var.trace_add("write", lambda *_args: self._capture_refresh_interval_draft())
+            Entry(interval_row, textvariable=self.refresh_interval_var, width=7, bg="#1d2022", fg=TEXT, insertbackground=TEXT, relief="flat").pack(side="left", padx=(10, 6), ipady=5)
+            Button(interval_row, text="Reset Default", command=self.reset_refresh_interval, bg="#1d2022", fg=TEXT, activebackground="#3a3d42", bd=0, padx=8, pady=5).pack(side="left")
+            self._settings_label(interval_row, "1–10000", font_size=9, color=MUTED, bg=PANEL).pack(side="left", padx=(8, 0))
+
+        elif page == "Colors":
+            for provider in ("codex", "antigravity"):
+                prefs = self.settings_draft["providers"][provider]
+                name = "Codex" if provider == "codex" else "Antigravity"
+                card = Frame(self.settings_content, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+                card.pack(fill="x", pady=5)
+                self._settings_label(card, name, font_size=11, bold=True, color=prefs["accent"], bg=PANEL).pack(side="left")
+                Button(card, text=f"{prefs['accent']}  Choose…", command=lambda p=provider: self.choose_provider_color(p), bg=PANEL, fg=TEXT, activebackground="#3a3d42", bd=0, padx=8, pady=5).pack(side="right")
+
+        elif page == "About":
+            self._settings_label(self.settings_content, "Codex Usage Widget", font_size=13, bold=True).pack(anchor="w", pady=(4, 2))
+            self._settings_label(self.settings_content, f"Version {APP_VERSION}", font_size=9, color=MUTED).pack(anchor="w", pady=(0, 14))
+            self._settings_label(self.settings_content, "Recent Changes", font_size=12, bold=True).pack(anchor="w", pady=(0, 8))
+            changes = self.load_recent_changes()
+            if changes:
+                for change in changes:
+                    card = Frame(self.settings_content, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, padx=11, pady=8)
+                    card.pack(fill="x", pady=3)
+                    self._settings_label(card, change, font_size=9, color=TEXT, bg=PANEL, wraplength=440, justify="left").pack(anchor="w")
+            else:
+                self._settings_label(self.settings_content, "No Change Log Is Available.", font_size=9, color=MUTED).pack(anchor="w")
+
+    def load_recent_changes(self):
+        bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        changelog = bundle_root / "docs" / "Changelog.md"
+        try:
+            lines = changelog.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        in_recent_changes = False
+        changes = []
+        for line in lines:
+            if line.startswith("## "):
+                in_recent_changes = line.strip() == "## Recent Changes"
+                continue
+            if in_recent_changes and line.startswith("- "):
+                changes.append(line[2:].strip())
+                if len(changes) == 5:
+                    break
+        return changes
+
+    def _change_draft(self, provider, key, value):
+        if provider is None:
+            self.settings_draft[key] = value
+        else:
+            self.settings_draft["providers"][provider][key] = value
+        self._update_settings_preview()
+
+    def _update_settings_preview(self):
+        if not hasattr(self, "settings_draft"):
+            return
+        for provider, row in getattr(self, "settings_preview_rows", {}).items():
+            prefs = self.settings_draft["providers"][provider]
+            if prefs["enabled"]:
+                row.pack(fill="x", pady=2)
+            else:
+                row.pack_forget()
+            label = self.settings_preview_labels[provider]
+            label.configure(fg=prefs["accent"])
+            self.settings_preview_names[provider].configure(fg=prefs["accent"])
+            usage = self.last_codex_usage if provider == "codex" else self.last_antigravity_usage
+            usage = usage or {}
+            values = []
+            if prefs["show_5h"]:
+                session = usage.get("session_percent")
+                values.append(f"5h {session if session is not None else '--'}%")
+            if prefs["show_weekly"]:
+                weekly = usage.get("weekly_percent")
+                values.append(f"Weekly {weekly if weekly is not None else '--'}%")
+            label.configure(text="    ".join(values) if values else "No Limits Selected")
+
+    def choose_provider_color(self, provider):
+        initial = self.settings_draft["providers"][provider]["accent"]
+        _rgb, color = colorchooser.askcolor(color=initial, parent=self.settings_window, title=f"Choose {'Codex' if provider == 'codex' else 'Antigravity'} accent")
+        if color and re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            self.settings_draft["providers"][provider]["accent"] = color.lower()
+            self.show_settings_page(self.settings_page)
+
+    def reset_settings_draft(self):
+        defaults = default_settings()
+        if self.settings_page == "Display":
+            for provider in ("codex", "antigravity"):
+                for key in ("enabled", "show_5h", "show_weekly"):
+                    self.settings_draft["providers"][provider][key] = defaults["providers"][provider][key]
+        elif self.settings_page == "Focus":
+            self.settings_draft["auto_focus_view"] = defaults["auto_focus_view"]
+            self.settings_draft["refresh_interval_minutes"] = defaults["refresh_interval_minutes"]
+        elif self.settings_page == "Colors":
+            for provider in ("codex", "antigravity"):
+                self.settings_draft["providers"][provider]["accent"] = defaults["providers"][provider]["accent"]
+        else:
+            return
+        self.show_settings_page(self.settings_page)
+
+    def reset_refresh_interval(self):
+        if self.settings_page == "Focus" and self.refresh_interval_var is not None:
+            self.refresh_interval_var.set(str(default_settings()["refresh_interval_minutes"]))
+
+    def _capture_refresh_interval_draft(self):
+        try:
+            interval = int(self.refresh_interval_var.get())
+        except (TypeError, ValueError):
+            return
+        if 1 <= interval <= 10000:
+            self.settings_draft["refresh_interval_minutes"] = interval
+
+    def cancel_settings(self):
+        if self.settings_window is not None:
+            self.settings_window.destroy()
+            self.settings_window = None
+
+    def commit_settings(self):
+        if self.settings_page == "Focus" and self.refresh_interval_var is not None:
+            try:
+                interval = int(self.refresh_interval_var.get())
+            except (TypeError, ValueError):
+                self.set_status("Enter a refresh interval from 1 to 10000", error=True)
+                return
+            if not 1 <= interval <= 10000:
+                self.set_status("Enter a refresh interval from 1 to 10000", error=True)
+                return
+            self.settings_draft["refresh_interval_minutes"] = interval
+        if not self._save_settings(self.settings_draft):
+            self.set_status("Settings could not be saved", error=True)
+            return
+        self.cancel_settings()
 
     def bind_drag_handle(self, widget):
         widget.bind("<ButtonPress-1>", self.start_drag)
@@ -1244,12 +1954,15 @@ class UsageWidget:
             x = self.root.winfo_x() + event.x - self.drag_x
             y = self.root.winfo_y() + event.y - self.drag_y
         self.root.geometry(f"+{x}+{y}")
+        self.position_x, self.position_y = x, y
 
     def save_position(self, _event=None):
         self.dragging = False
+        self.position_x = self.root.winfo_x()
+        self.position_y = self.root.winfo_y()
         geometry = {
-            "x": self.root.winfo_x(),
-            "y": self.root.winfo_y(),
+            "x": self.position_x,
+            "y": self.position_y,
             "width": self.width,
             "height": self.height,
             "scale": self.scale,
@@ -1261,6 +1974,7 @@ class UsageWidget:
         work_area = work_area_for_point()
         geometry = centered_geometry(self.width, self.height, work_area)
         geometry["scale"] = self.scale
+        self.position_x, self.position_y = geometry["x"], geometry["y"]
         self.root.geometry(f"{self.width}x{self.height}+{geometry['x']}+{geometry['y']}")
         save_state(state_with_geometry(load_state(), geometry, include_last_good=True))
 
@@ -1268,6 +1982,13 @@ class UsageWidget:
         if self.closing:
             return
         self.closing = True
+        self.antigravity_plan_stop.set()
+        if self.settings_window is not None:
+            try:
+                self.settings_window.destroy()
+            except TclError:
+                pass
+            self.settings_window = None
         self.save_position()
         self.root.destroy()
 
@@ -1302,7 +2023,16 @@ class UsageWidget:
     def update_visibility(self):
         dragging = getattr(self, "dragging", False)
         self_focused = active_process_id() == os.getpid()
-        focused = dragging or self_focused or target_app_has_focus()
+        if hasattr(self, "provider_widgets"):
+            active_provider = self.last_focused_provider if self_focused else focused_provider()
+            target_focused = not SHOW_ONLY_WHEN_CODEX_FOCUSED or active_provider is not None
+            if not self_focused and active_provider != self.last_focused_provider:
+                self.last_focused_provider = active_provider
+                self.expanded_provider = None
+                self.apply_display_settings()
+        else:
+            target_focused = target_app_has_focus()
+        focused = dragging or self_focused or target_focused
         timed_hidden = time.time() < self.hidden_until
         hover_blocked = self.hidden_for_hover and self.cursor_inside_last_bounds()
 
@@ -1346,6 +2076,19 @@ class UsageWidget:
             label = getattr(self, attr, None)
             if label is not None:
                 label.configure(text=text)
+        if hasattr(self, "usage_bars"):
+            for row, key in (("5h", "session_percent"), ("weekly", "weekly_percent")):
+                items = self.usage_bars.get(("codex" if session_pct_attr == "session_percent" else "antigravity", row))
+                if items:
+                    percent = usage.get(key)
+                    if percent is None:
+                        self.canvas.itemconfigure(items[0], state="hidden")
+                        self.canvas.itemconfigure(items[1], state="hidden")
+                    else:
+                        accent = self.settings["providers"]["codex" if session_pct_attr == "session_percent" else "antigravity"]["accent"]
+                        self.canvas.itemconfigure(items[0], fill=DIVIDER, state="normal")
+                        self.canvas.itemconfigure(items[1], fill=accent, state="normal")
+                        self.apply_display_settings()
 
     def apply_codex_usage(self, usage):
         self.last_codex_usage = usage
@@ -1361,8 +2104,9 @@ class UsageWidget:
 
     def apply_antigravity_usage(self, usage):
         self.last_antigravity_usage = usage
+        plan = usage.get("plan") or getattr(self, "cached_antigravity_plan", "")
         self._apply_provider_labels(
-            usage,
+            {**usage, "plan": plan},
             ("antigravity_plan",),
             "antigravity_session_percent",
             "antigravity_weekly_percent",
@@ -1463,12 +2207,57 @@ class UsageWidget:
 
     def schedule_refresh(self):
         self.refresh_async()
-        self.root.after(REFRESH_SECONDS * 1000, self.schedule_refresh)
+        interval = settings_from_state(load_state())["refresh_interval_minutes"]
+        self.root.after(interval * 60 * 1000, self.schedule_refresh)
+
+    def save_antigravity_plan_cache(self):
+        state = load_state()
+        if not isinstance(state, dict):
+            state = {}
+        state["antigravity_plan_cache"] = {
+            "name": self.cached_antigravity_plan,
+            "checked_at": self.antigravity_plan_checked_at,
+        }
+        save_state(state)
+
+    def apply_antigravity_plan(self, plan):
+        self.cached_antigravity_plan = plan
+        self.save_antigravity_plan_cache()
+        usage_plan = (self.last_antigravity_usage or {}).get("plan")
+        self.antigravity_plan.configure(text=usage_plan or plan)
+
+    def check_antigravity_plan(self):
+        try:
+            plan = read_antigravity_plan(self.antigravity_plan_stop)
+        except (OSError, ValueError) as exc:
+            write_diagnostic("antigravity_plan", exc)
+            return
+        if plan and not self.antigravity_plan_stop.is_set():
+            self.schedule_ui_callback(lambda: self.apply_antigravity_plan(plan))
+
+    def schedule_antigravity_plan_check(self):
+        if self.antigravity_plan_timer is not None:
+            self.root.after_cancel(self.antigravity_plan_timer)
+        now = time.time()
+        remaining = self.antigravity_plan_checked_at + ANTIGRAVITY_PLAN_CHECK_SECONDS - now
+        if remaining <= 0:
+            if self.settings["providers"]["antigravity"]["enabled"] and sys.platform == "win32":
+                self.antigravity_plan_checked_at = now
+                self.save_antigravity_plan_cache()
+                threading.Thread(target=self.check_antigravity_plan).start()
+            remaining = ANTIGRAVITY_PLAN_CHECK_SECONDS
+        self.antigravity_plan_timer = self.root.after(
+            math.ceil(remaining * 1000), self.schedule_antigravity_plan_check
+        )
 
     def run(self):
         self.schedule_refresh()
+        self.schedule_antigravity_plan_check()
         self.update_visibility()
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self.antigravity_plan_stop.set()
 
 
 def parse_args(argv=None):

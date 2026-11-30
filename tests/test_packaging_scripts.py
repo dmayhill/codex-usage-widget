@@ -13,7 +13,7 @@ RESET_DEBUG = (ROOT / "scripts" / "reset-codex-usage-widget-debug.cmd").read_tex
 VBS_LAUNCHER = (ROOT / "start-codex-usage-widget.vbs").read_text(encoding="utf-8")
 
 
-def test_version_parity_matches_release_1_1_0():
+def test_version_parity_matches_release_1_1_1():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     widget_source = (ROOT / "codex_usage_widget.py").read_text(encoding="utf-8")
     pyproject_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', pyproject)
@@ -21,8 +21,8 @@ def test_version_parity_matches_release_1_1_0():
 
     assert pyproject_match is not None
     assert app_version_match is not None
-    assert pyproject_match.group(1) == "1.1.0"
-    assert app_version_match.group(1) == "1.1.0"
+    assert pyproject_match.group(1) == "1.1.1"
+    assert app_version_match.group(1) == "1.1.1"
 
 
 def test_installer_and_build_use_the_shared_exact_versions():
