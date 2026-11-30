@@ -49,6 +49,48 @@ if ($LASTEXITCODE -ne 0) {
     throw "codex-cli-usage did not return usage JSON."
 }
 
+$AgyCommand = $null
+$AgyLocalExe = Join-Path $env:LOCALAPPDATA "agy\bin\agy.exe"
+$AgyCandidates = @(
+    $AgyLocalExe,
+    (Join-Path $env:USERPROFILE ".local\bin\agy.exe"),
+    (Join-Path $env:LOCALAPPDATA "Programs\antigravity\bin\agy.exe")
+)
+
+Write-Host ""
+Write-Host "Checking Antigravity CLI (agy)..."
+if (Command-Exists "agy") {
+    $AgyCommand = (Get-Command "agy").Source
+} else {
+    foreach ($Candidate in $AgyCandidates) {
+        if (Test-Path -LiteralPath $Candidate) {
+            $AgyCommand = $Candidate
+            break
+        }
+    }
+}
+
+if ($AgyCommand) {
+    $PreviousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $AgyCommand -p /usage --output-format json | Out-Null
+        $AgyExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PreviousErrorAction
+    }
+    if ($AgyExitCode -ne 0) {
+        Write-Warning "agy -p /usage --output-format json did not return usage data yet."
+        Write-Host "Run agy to sign in to your Antigravity account, then verify usage output."
+    } else {
+        Write-Host "Antigravity usage data is ready."
+    }
+} else {
+    Write-Warning "agy was not found. Skipping Antigravity CLI check; Codex setup succeeded."
+    Write-Host "To enable Antigravity usage tracking, install the official Antigravity CLI (agy) manually:"
+    Write-Host "  https://antigravity.google/docs/cli/reference.md"
+}
+
 Write-Host ""
 Write-Host "Install complete."
 Write-Host "Run the widget with:"

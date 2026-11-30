@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 
@@ -12,9 +13,22 @@ RESET_DEBUG = (ROOT / "scripts" / "reset-codex-usage-widget-debug.cmd").read_tex
 VBS_LAUNCHER = (ROOT / "start-codex-usage-widget.vbs").read_text(encoding="utf-8")
 
 
+def test_version_parity_matches_release_1_1_0():
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    widget_source = (ROOT / "codex_usage_widget.py").read_text(encoding="utf-8")
+    pyproject_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', pyproject)
+    app_version_match = re.search(r'(?m)^APP_VERSION\s*=\s*"([^"]+)"\s*$', widget_source)
+
+    assert pyproject_match is not None
+    assert app_version_match is not None
+    assert pyproject_match.group(1) == "1.1.0"
+    assert app_version_match.group(1) == "1.1.0"
+
+
 def test_installer_and_build_use_the_shared_exact_versions():
     assert '$CodexCliUsageVersion = "0.1.7"' in VERSION_SOURCE
     assert '$PyInstallerVersion = "6.21.0"' in VERSION_SOURCE
+    assert "antigravity-usage" not in VERSION_SOURCE.lower()
     assert '. $VersionFile' in INSTALLER
     assert '. $VersionFile' in BUILD_SCRIPT
     assert '"codex-cli-usage==$CodexCliUsageVersion"' in INSTALLER
@@ -25,9 +39,23 @@ def test_missing_uv_guidance_does_not_execute_a_remote_script():
     for script in (INSTALLER, BUILD_SCRIPT):
         lowered = script.lower()
         assert "irm https://" not in lowered
+        assert "iwr https://" not in lowered
+        assert "curl " not in lowered
         assert "| iex" not in lowered
+        assert "invoke-expression" not in lowered
         assert "winget install --id=astral-sh.uv -e" in lowered
         assert "https://docs.astral.sh/uv/getting-started/installation/" in lowered
+
+
+def test_installer_checks_antigravity_cli_non_destructively_without_remote_bootstrap():
+    lowered = INSTALLER.lower()
+    assert "antigravity-usage" not in lowered
+    assert "npm install" not in lowered
+    assert 'command-exists "agy"' in lowered
+    assert r'join-path $env:localappdata "agy\bin\agy.exe"' in lowered
+    assert "-p /usage --output-format json" in lowered
+    assert "write-warning" in lowered
+    assert "https://antigravity.google/docs/cli/reference.md" in lowered
 
 
 def test_operational_launchers_live_under_scripts_and_resolve_the_project_root():
