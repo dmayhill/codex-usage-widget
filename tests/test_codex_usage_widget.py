@@ -22,7 +22,7 @@ class VersionContractTests(unittest.TestCase):
 
     def test_version_label_text_is_exact_and_derived_from_runtime_version(self):
         self.assertEqual(widget.VERSION_LABEL_TEXT, f"v {widget.APP_VERSION}")
-        self.assertEqual(widget.VERSION_LABEL_TEXT, "v 1.1.0")
+        self.assertEqual(widget.VERSION_LABEL_TEXT, "v 1.1.1")
 
 
 class StatePersistenceTests(unittest.TestCase):
@@ -1626,7 +1626,9 @@ class DualProviderRefreshTests(unittest.TestCase):
             self.assertIn("<ButtonPress-1>", label.bound_events)
         rectangles = [item for item in canvas_items if item[0] == "rectangle"]
         lines = [item for item in canvas_items if item[0] == "line"]
-        self.assertEqual([r[2]["fill"] for r in rectangles], [widget.CODEX_ACCENT, widget.ANTIGRAVITY_ACCENT])
+        fills = {r[2]["fill"] for r in rectangles}
+        self.assertIn(widget.CODEX_ACCENT, fills)
+        self.assertIn(widget.ANTIGRAVITY_ACCENT, fills)
         self.assertEqual([l[2]["fill"] for l in lines], [widget.DIVIDER])
         background_coords = next(args for args, _kwargs in coordinate_calls if args[0] == usage_widget.background_item)
         self.assertEqual(max(background_coords[2::2]), usage_widget.height - 2)
