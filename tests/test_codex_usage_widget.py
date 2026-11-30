@@ -7,7 +7,7 @@ import threading
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import codex_usage_widget as widget
 
@@ -81,6 +81,61 @@ class StatePersistenceTests(unittest.TestCase):
         self.assertTrue(widget.save_state(geometry, path))
 
         self.assertEqual(widget.geometry_from_state(widget.load_state(path)), geometry)
+
+    def test_preferences_round_trip_without_losing_geometry_or_last_good(self):
+        original = {
+            "x": 100,
+            "y": 200,
+            "width": 420,
+            "height": 305,
+            "scale": 1.0,
+            "last_good": {"x": 100, "y": 200, "width": 420, "height": 305, "scale": 1.0},
+        }
+        settings = widget.default_settings()
+        settings["providers"]["codex"]["enabled"] = False
+        settings["providers"]["antigravity"]["accent"] = "#aa33ff"
+
+        saved = widget.state_with_settings(original, settings)
+        restored = widget.settings_from_state(saved)
+
+        self.assertEqual(widget.geometry_from_state(saved), widget.geometry_from_state(original))
+        self.assertEqual(saved["last_good"], original["last_good"])
+        self.assertFalse(restored["providers"]["codex"]["enabled"])
+        self.assertEqual(restored["providers"]["antigravity"]["accent"], "#aa33ff")
+
+    def test_missing_and_invalid_preferences_use_safe_defaults_per_field(self):
+        self.assertEqual(widget.settings_from_state({}), widget.default_settings())
+        invalid = {
+            "auto_focus_view": "yes",
+            "providers": {
+                "codex": {"enabled": 1, "show_5h": False, "accent": "red"},
+                "antigravity": {"show_weekly": "off", "accent": "#aabbcc"},
+            },
+        }
+
+        settings = widget.normalize_settings(invalid)
+
+        self.assertTrue(settings["auto_focus_view"])
+        self.assertTrue(settings["providers"]["codex"]["enabled"])
+        self.assertFalse(settings["providers"]["codex"]["show_5h"])
+        self.assertEqual(settings["providers"]["codex"]["accent"], widget.CODEX_ACCENT)
+        self.assertTrue(settings["providers"]["antigravity"]["show_weekly"])
+        self.assertEqual(settings["providers"]["antigravity"]["accent"], "#aabbcc")
+
+    def test_save_settings_merges_preferences_into_existing_state(self):
+        settings = widget.default_settings()
+        settings["auto_focus_view"] = False
+        saved = []
+
+        with (
+            patch.object(widget, "load_state", return_value={"x": 12, "y": 34, "width": 420, "height": 305, "scale": 1.0}),
+            patch.object(widget, "save_state", side_effect=lambda state: saved.append(state) or True),
+        ):
+            self.assertTrue(widget.save_settings(settings))
+
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["x"], 12)
+        self.assertFalse(saved[0]["settings"]["auto_focus_view"])
 
     def test_missing_or_corrupt_state_falls_back_to_empty_state(self):
         path = self.root / "state.json"
@@ -285,6 +340,27 @@ class SingleInstanceLockTests(unittest.TestCase):
 
 
 class FocusDetectionTests(unittest.TestCase):
+    def test_focused_provider_identifies_codex_chatgpt_antigravity_and_unrelated_apps(self):
+        cases = (
+            ("Codex — Project", "", "codex"),
+            ("ChatGPT", "", "codex"),
+            ("app.py — workspace — Antigravity", "", "antigravity"),
+            ("Notepad", r"C:\Windows\notepad.exe", None),
+        )
+        for title, process_path, expected in cases:
+            with self.subTest(title=title), patch.object(widget, "active_window_title", return_value=title), patch.object(
+                widget, "active_process_path", return_value=process_path
+            ):
+                self.assertEqual(widget.focused_provider(), expected)
+
+    def test_focused_provider_uses_process_path_when_title_is_unavailable(self):
+        with (
+            patch.object(widget, "active_window_title", return_value=""),
+            patch.object(widget, "active_process_path", return_value=r"C:\Apps\Antigravity\antigravity.exe"),
+        ):
+            self.assertEqual(widget.focused_provider(), "antigravity")
+
+
     def test_normal_codex_title_is_checked_before_the_process_path(self):
         with (
             patch.object(widget, "active_window_title", return_value="Codex — Project"),
@@ -455,6 +531,38 @@ class FocusDetectionTests(unittest.TestCase):
         focus_check.assert_called_once_with()
         self.assertEqual(instance.root.actions, ["withdraw"])
 
+    def test_focus_change_clears_manual_expansion_and_reflows_provider_view(self):
+        class StubRoot:
+            def state(self):
+                return "normal"
+
+            def after(self, _delay, _callback):
+                pass
+
+        instance = widget.UsageWidget.__new__(widget.UsageWidget)
+        instance.root = StubRoot()
+        instance.hidden_until = 0
+        instance.hidden_for_hover = False
+        instance.last_bounds = None
+        instance.current_bounds = lambda: (0, 0, 100, 100)
+        instance.cursor_inside_last_bounds = lambda: False
+        instance.dragging = False
+        instance.provider_widgets = {}
+        instance.last_focused_provider = "codex"
+        instance.expanded_provider = "antigravity"
+        instance.apply_display_settings = Mock()
+
+        with (
+            patch.object(widget, "active_process_id", return_value=12345),
+            patch.object(widget, "target_app_has_focus", return_value=True),
+            patch.object(widget, "focused_provider", return_value="antigravity"),
+        ):
+            instance.update_visibility()
+
+        self.assertEqual(instance.last_focused_provider, "antigravity")
+        self.assertIsNone(instance.expanded_provider)
+        instance.apply_display_settings.assert_called_once_with()
+
     def test_update_visibility_stays_visible_while_dragging_or_self_focused(self):
         class StubRoot:
             def __init__(self):
@@ -540,6 +648,39 @@ class FocusDetectionTests(unittest.TestCase):
         with patch.object(widget, "load_state", return_value={}), patch.object(widget, "save_state"):
             instance.save_position()
         self.assertFalse(instance.dragging)
+
+
+class DisplayPlanTests(unittest.TestCase):
+    def test_focus_collapses_only_the_inactive_provider_by_default(self):
+        settings = widget.default_settings()
+
+        self.assertEqual(
+            widget.display_plan(settings, "codex", None),
+            {"enabled": ["codex", "antigravity"], "collapsed": "antigravity"},
+        )
+        self.assertEqual(
+            widget.display_plan(settings, "antigravity", None),
+            {"enabled": ["codex", "antigravity"], "collapsed": "codex"},
+        )
+
+    def test_manual_expansion_disables_auto_collapse_until_caller_resets_it(self):
+        settings = widget.default_settings()
+
+        self.assertIsNone(widget.display_plan(settings, "codex", "antigravity")["collapsed"])
+        self.assertEqual(widget.display_plan(settings, "antigravity", None)["collapsed"], "codex")
+
+    def test_disabling_auto_focus_or_a_provider_never_collapses_the_remaining_view(self):
+        settings = widget.default_settings()
+        settings["auto_focus_view"] = False
+        self.assertIsNone(widget.display_plan(settings, "codex", None)["collapsed"])
+
+        settings["auto_focus_view"] = True
+        settings["providers"]["codex"]["enabled"] = False
+        plan = widget.display_plan(settings, "antigravity", None)
+        self.assertEqual(plan, {"enabled": ["antigravity"], "collapsed": None})
+
+        settings["providers"]["antigravity"]["enabled"] = False
+        self.assertEqual(widget.display_plan(settings, "codex", None), {"enabled": [], "collapsed": None})
 
 
 class UsageNormalizationTests(unittest.TestCase):
@@ -1359,6 +1500,7 @@ class DualProviderRefreshTests(unittest.TestCase):
     def test_usage_widget_init_builds_stacked_layout_and_registers_all_labels_for_drag(self):
         created_labels = []
         canvas_items = []
+        coordinate_calls = []
 
         class StubTk:
             def __init__(self):
@@ -1367,6 +1509,12 @@ class DualProviderRefreshTests(unittest.TestCase):
 
             def winfo_screenwidth(self):
                 return 1920
+
+            def winfo_x(self):
+                return 0
+
+            def winfo_y(self):
+                return 0
 
             def title(self, text):
                 self.titles.append(text)
@@ -1402,17 +1550,30 @@ class DualProviderRefreshTests(unittest.TestCase):
             def pack(self, **_kwargs):
                 pass
 
+            def configure(self, **_kwargs):
+                pass
+
+            def itemconfigure(self, *_args, **_kwargs):
+                pass
+
+            def coords(self, *_args, **_kwargs):
+                coordinate_calls.append((_args, _kwargs))
+
             def create_polygon(self, *args, **kwargs):
                 canvas_items.append(("polygon", args, kwargs))
+                return len(canvas_items)
 
             def create_window(self, x, y, **kwargs):
                 canvas_items.append(("window", (x, y), kwargs))
+                return len(canvas_items)
 
             def create_rectangle(self, *args, **kwargs):
                 canvas_items.append(("rectangle", args, kwargs))
+                return len(canvas_items)
 
             def create_line(self, *args, **kwargs):
                 canvas_items.append(("line", args, kwargs))
+                return len(canvas_items)
 
             def bind(self, event, _handler):
                 self.bound_events.append(event)
@@ -1432,6 +1593,9 @@ class DualProviderRefreshTests(unittest.TestCase):
         class StubButton:
             def __init__(self, *_args, **kwargs):
                 self.kwargs = dict(kwargs)
+
+            def configure(self, **kwargs):
+                self.kwargs.update(kwargs)
 
         with (
             patch.object(widget, "Tk", StubTk),
@@ -1464,6 +1628,8 @@ class DualProviderRefreshTests(unittest.TestCase):
         lines = [item for item in canvas_items if item[0] == "line"]
         self.assertEqual([r[2]["fill"] for r in rectangles], [widget.CODEX_ACCENT, widget.ANTIGRAVITY_ACCENT])
         self.assertEqual([l[2]["fill"] for l in lines], [widget.DIVIDER])
+        background_coords = next(args for args, _kwargs in coordinate_calls if args[0] == usage_widget.background_item)
+        self.assertEqual(max(background_coords[2::2]), usage_widget.height - 2)
 
     def test_apply_all_usage_codex_only_ok_preserves_antigravity(self):
         usage_widget = self._make_widget()

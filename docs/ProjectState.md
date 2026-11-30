@@ -1,14 +1,14 @@
 # Project State
 
-_Snapshot: 2026-11-30 (`v1.1.0`, branch `feat/antigravity-usage-tracking`). Prior v1.0.0 baseline checkpoint history through `ac5f81f`._
+_Snapshot: 2026-11-30 (`v1.1.1`, release branch `codex/release-1.1.1`). The 1.1.1 settings, focus, and Antigravity plan updates are prepared for release._
 
 ## Purpose
 
-The Codex Usage Widget is a small Windows always-on-top widget that displays Codex and Antigravity remaining usage for the 5-hour and weekly windows, reset information, plans, and refresh time while Codex, ChatGPT desktop, or Antigravity is in focus.
+The Codex Usage Widget is a small Windows always-on-top widget that displays Codex and Antigravity remaining usage for the 5-hour and weekly windows, reset information, plans, and refresh time while Codex, ChatGPT desktop, or Antigravity is in focus. Local preferences control provider visibility, individual windows, accent colors, and focus-aware collapsing.
 
 ## Status and maturity
 
-Feature-complete `v1.1.0` dual-provider update on branch `feat/antigravity-usage-tracking`. Dual-provider fetching/normalization using Google's official `agy` CLI (`agy -p /usage --output-format json`), stacked color-coded UI (`Codex` + `Antigravity`), expanded focus detection, non-destructive `agy` installer check, automated test coverage, and synchronized documentation are implemented in the working tree.
+The `v1.1.1` release includes the dual-provider widget, focus-aware layout, centered settings pages, configurable universal refresh interval, and a cached daily Antigravity plan lookup.
 
 ## Completed (v1.1.0 dual-provider feature)
 
@@ -18,6 +18,13 @@ Feature-complete `v1.1.0` dual-provider update on branch `feat/antigravity-usage
 - Expanded `target_app_has_focus()` supporting `codex.exe`, `chatgpt.exe`, and `antigravity.exe` with constrained Store/container title patterns (`CODEX_WINDOW_TITLE_PATTERNS`, `CHATGPT_WINDOW_TITLE_PATTERNS`, `ANTIGRAVITY_WINDOW_TITLE_PATTERNS`) that exclude browser tabs.
 - `v1.1.0` runtime/metadata bump (`pyproject.toml`, `APP_VERSION`) and non-destructive `agy` check/smoke-test in `scripts/install-windows.ps1` (without npm `antigravity-usage` or remote bootstrap scripts).
 - Synchronized `README.md`, `docs/Architecture.md`, `docs/ProjectState.md`, `docs/tickets/antigravity-usage-tracking/contract.md`, and packaging/runtime automated tests.
+
+## Completed follow-up UI improvements
+
+- Focus detection now identifies Codex/ChatGPT or Antigravity. The focused provider stays expanded; the other collapses to a color-coded header with a one-click show control. Manual expansion lasts until focus changes.
+- The Option 7 settings layout adds a category rail, current usage preview, and side-by-side provider cards. Each card has a whole-provider switch, independent 5h and weekly switches, and an accent color picker; Focus and Colors have their own category pages.
+- Settings are staged in the dialog: Done applies them, Cancel discards them, and Reset defaults restores defaults in the draft. Preferences are validated and stored beside existing geometry, preserving geometry-only state files and `last_good` positions.
+- Panel content and height reflow when providers or limit rows are hidden. When no provider is selected, the widget shows an empty-state message while keeping Settings available.
 
 ## Completed (v1.0.0 baseline)
 
@@ -71,12 +78,15 @@ usage-data source.
 - Integrated regression: 40 tests passed. Source compilation passed without writing bytecode. Pinned PyInstaller 6.21.0
   produced a non-empty standalone executable. GitHub workflow and release-publication state are tracked by PR #4 and
   issue #3.
+- Settings/focus follow-up: 82 tests and 21 subtests passed; compilation and `git diff --check` passed. Native Windows
+  visual inspection of the new dialog remains unverified because the launched Tk window did not appear in the desktop
+  window inventory during this session.
 
 ## Priorities
 
 1. Complete the v1.0.0 GitHub review, merge, tag, and publication workflow tracked by PR #4 and issue #3.
 2. Keep the README, continuity docs, and CI workflow synchronized when runtime or packaging behavior changes.
 
-## Future Improvements (Backlog — Not Yet Implemented)
+## Future improvements
 
-- **Context-aware active-provider view with quick expand/collapse:** Automatically highlight or show only the limits for whichever app is currently in focus (e.g., Codex limits when Codex/ChatGPT is active, Antigravity limits when Antigravity is active), with a lightweight one-click control (such as a compact color-coded toggle/bar or clickable minimize/maximize per provider tile) to expand the non-active provider's limits on demand.
+No additional UI backlog items are recorded in this snapshot.

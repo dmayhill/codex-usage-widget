@@ -9,8 +9,9 @@ The application is a single Python/Tkinter process with four concerns:
 
 1. Read usage data concurrently from `codex-cli-usage json` and `agy -p /usage --output-format json` (or their local fallback caches).
 2. Normalize heterogeneous provider JSON into `5h` session and `Weekly` remaining percentages, plans, and reset labels.
-3. Render and manage a stacked, color-coded Windows desktop widget (`BASE_WIDTH = 420`, `BASE_HEIGHT = 305`, `CODEX_ACCENT = "#4ade80"`, `ANTIGRAVITY_ACCENT = "#60a5fa"`), including focus visibility, scaling, persistence, and refresh scheduling.
-4. Keep machine-local state and bounded diagnostics separate from source and packaged application files.
+3. Render and manage a stacked, color-coded Windows desktop widget (`BASE_WIDTH = 420`, `BASE_HEIGHT = 305`, default Codex and Antigravity accents), including focus-aware provider emphasis, per-provider visibility, scaling, persistence, and refresh scheduling.
+4. Provide a separate Tk settings window with a widget preview, category navigation, provider cards, individual limit switches, focus behavior, and provider color selection.
+5. Keep machine-local state and bounded diagnostics separate from source and packaged application files.
 
 PowerShell, CMD, and VBScript files provide installation, launch, debug, reset, and packaging workflows around the Python entry point.
 
@@ -55,7 +56,7 @@ tests/
 
 ## Data flow
 
-`UsageWidget.schedule_refresh()` triggers `refresh_async()`, whose background thread calls `load_all_usage()`. `load_all_usage()` runs `load_usage()` (Codex) and `load_antigravity_usage()` (Antigravity) concurrently in a `ThreadPoolExecutor(max_workers=2)` with per-provider error isolation:
+`UsageWidget.schedule_refresh()` triggers `refresh_async()`, whose background thread calls `load_all_usage()`. `load_all_usage()` runs `load_usage()` (Codex) and `load_antigravity_usage()` (Antigravity) concurrently in a `ThreadPoolExecutor(max_workers=2)` with per-provider error isolation. `focused_provider()` maps the foreground title/process to Codex (including ChatGPT desktop), Antigravity, or no tracked provider; `target_app_has_focus()` continues to provide the visibility predicate:
 
 - **Codex (`load_usage()`):** `find_usage_command()` checks `PATH`, then configured/default Windows `uv` tool locations. `_load_usage_json()` invokes `codex-cli-usage json` (retrying once on subprocess, timeout, or JSON error, or falling back to `%USERPROFILE%\.codex\usage-limits.json`) and passes decoded data to `normalize_usage()`.
 - **Antigravity (`load_antigravity_usage()`):** `find_antigravity_command()` checks `PATH` (`agy`) and Windows candidate paths (`%LOCALAPPDATA%\agy\bin\agy.exe`, `%USERPROFILE%\.local\bin\agy.exe`, `%LOCALAPPDATA%\Programs\antigravity\bin\agy.exe`). `_load_usage_json()` invokes `agy -p /usage --output-format json` with `ANTIGRAVITY_TIMEOUT_SECONDS = 20` (retrying once on subprocess, timeout, or JSON error, or falling back to `%USERPROFILE%\.gemini\antigravity\usage-limits.json`) and passes decoded data to `normalize_antigravity_usage()`.
@@ -65,13 +66,15 @@ Normalized results are applied on the Tkinter thread by `apply_all_usage()` (`ap
 
 ## Dual-section UI layout and focus detection
 
-The panel stacks two color-coded sections separated by a horizontal divider (`DIVIDER = "#3a3d42"`):
+The panel stacks two color-coded sections separated by a horizontal divider (`DIVIDER = "#3a3d42"`). The active provider is fully shown while the other collapses to a compact header when auto-focus view is enabled; a show control expands it until the next focus change. Provider and individual 5h/weekly rows can also be hidden in settings. Layout height and provider positions reflow to the visible content:
 
 - **Codex section (`CODEX_ACCENT = "#4ade80"`):** left accent bar, `Codex` header + plan label, `5h` row, and `Weekly` row.
 - **Antigravity section (`ANTIGRAVITY_ACCENT = "#60a5fa"`):** left accent bar, `Antigravity` header + plan label, `5h` row, and `Weekly` row.
 - **Footer:** refresh status, right-click hide hint, and `refresh` button.
 
-On startup, geometry is loaded from `codex_usage_widget_state.json`. Source runs use the file beside the script. Frozen/packaged runs use `%LOCALAPPDATA%\CodexUsageWidget\codex_usage_widget_state.json` and migrate an adjacent executable-era state file when needed. Geometry is clamped to a monitor work area, restored or centered, and saved atomically with a `last_good` position. Visibility is checked every 250 ms by `target_app_has_focus()` (aliased as `codex_has_focus()`): it first matches `active_window_title()` against `TARGET_WINDOW_TITLE_PATTERNS` (`CODEX_WINDOW_TITLE_PATTERNS`, `CHATGPT_WINDOW_TITLE_PATTERNS`, `ANTIGRAVITY_WINDOW_TITLE_PATTERNS`) as the constrained Store/container fallback (excluding browser tabs), then falls back to `active_process_path()` basename matching against `TARGET_PROCESS_NAMES` (`codex.exe`, `chatgpt.exe`, `antigravity.exe`). Right-click temporarily withdraws the widget for 20 seconds.
+On startup, geometry and optional settings are loaded from `codex_usage_widget_state.json`. Source runs use the file beside the script. Frozen/packaged runs use `%LOCALAPPDATA%\CodexUsageWidget\codex_usage_widget_state.json` and migrate an adjacent executable-era state file when needed. Settings include auto-focus view, provider enabled state, 5h/weekly row visibility, and `#RRGGBB` accents. Missing or malformed values fall back field-by-field to defaults, so existing geometry-only state remains valid. Geometry is clamped to a monitor work area, restored or centered, and saved atomically with a `last_good` position. Visibility is checked every 250 ms by `target_app_has_focus()` (aliased as `codex_has_focus()`): it first matches `active_window_title()` against `TARGET_WINDOW_TITLE_PATTERNS` (`CODEX_WINDOW_TITLE_PATTERNS`, `CHATGPT_WINDOW_TITLE_PATTERNS`, `ANTIGRAVITY_WINDOW_TITLE_PATTERNS`) as the constrained Store/container fallback (excluding browser tabs), then falls back to `active_process_path()` basename matching against `TARGET_PROCESS_NAMES` (`codex.exe`, `chatgpt.exe`, `antigravity.exe`). Right-click temporarily withdraws the widget for 20 seconds.
+
+The centered settings window uses a left category rail for Display, Focus, Colors, and About. Display shows a compact preview and side-by-side provider cards with master provider switches and per-window switches; accent colors are managed on Colors. Changes are staged until Save; Cancel discards the draft and Reset Page Defaults resets only the active page before applying it. A universal refresh interval is configurable from 1 to 10,000 minutes.
 
 State and diagnostics use the same active application directory: source runs write `codex_usage_widget.log` beside the
 script, while packaged runs write `%LOCALAPPDATA%\CodexUsageWidget\codex_usage_widget.log`. Diagnostics contain only
