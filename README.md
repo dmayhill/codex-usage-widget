@@ -1,22 +1,23 @@
 # Codex Usage Widget
 
-A small Windows widget that keeps Codex usage visible while you work.
+A small Windows widget that keeps Codex and Antigravity usage visible while you work.
 
-The widget displays its current version, `v 1.0.1`, in small, muted text
+The widget displays its current version, `v 1.1.0`, in small, muted text
 immediately to the left of the `x` close button.
 
-It shows Codex-style remaining usage for:
+It shows a stacked, color-coded dual-provider layout with **Codex** (green accent, `#4ade80`) on top and **Antigravity** (blue accent, `#60a5fa`) below, displaying remaining usage for:
 
 - `5h`
 - `Weekly`
+- account plan (when provided by the CLI)
 - reset time/date
-- last refresh time
+- last refresh time (with independent per-provider error handling)
 
-The widget is always on top, remembers its position, refreshes every 5 minutes, and hides when Codex is not the focused app.
+The widget is always on top, remembers its position, refreshes every 5 minutes, and hides when Codex, ChatGPT desktop, or Antigravity is not the focused app.
 
 ## Screenshot
 
-No screenshot is bundled yet. The widget is a compact dark panel designed to sit near the lower-left Codex settings area.
+No screenshot is bundled yet. The widget is a compact dark panel with stacked Codex and Antigravity sections designed to sit unobtrusively on screen while you work.
 
 ## Requirements
 
@@ -25,8 +26,9 @@ No screenshot is bundled yet. The widget is a compact dark panel designed to sit
 - Python 3 with Tkinter, or the bundled Codex Python runtime
 - [`uv`](https://docs.astral.sh/uv/)
 - [`codex-cli-usage`](https://github.com/wakamex/codex-cli-usage)
+- **For Antigravity tracking (optional for Codex-only use):** Google's official [`agy` CLI](https://antigravity.google/docs/cli/reference.md)
 
-The widget itself uses only the Python standard library. `codex-cli-usage` is used as the usage data source.
+The widget itself uses only the Python standard library. `codex-cli-usage` and `agy` are used as the external usage data sources.
 
 ## Install
 
@@ -36,9 +38,13 @@ Open PowerShell in this folder and run:
 .\scripts\install-windows.ps1
 ```
 
-That script installs the pinned `codex-cli-usage` version, and checks that usage JSON can be read. If `uv` is missing, it prints official installation guidance and exits without downloading or executing a remote script.
+That script installs the pinned `codex-cli-usage` version (`0.1.7`) via `uv`, checks that Codex usage JSON can be read, and then runs a non-destructive check for the official `agy` CLI:
 
-You can also install the dependency manually:
+- If `uv` is missing, it prints official installation guidance (`winget install --id=astral-sh.uv -e`) and exits without downloading or executing a remote script.
+- If `agy` is found (on `PATH` or `%LOCALAPPDATA%\agy\bin\agy.exe`), it runs `agy -p /usage --output-format json` as a smoke check (reminding you to run `agy` to sign in if usage data is not ready).
+- If `agy` is missing, it prints the official Antigravity CLI documentation link (`https://antigravity.google/docs/cli/reference.md`) and warns cleanly without downloading or executing a remote script or failing Codex setup.
+
+You can also install and verify the dependencies manually:
 
 ```powershell
 winget install --id=astral-sh.uv -e
@@ -46,10 +52,15 @@ uv tool install --force codex-cli-usage==0.1.7
 codex-cli-usage json
 ```
 
+For Antigravity usage tracking, install the official `agy` CLI (default Windows path `%LOCALAPPDATA%\agy\bin\agy.exe`), sign in via `agy`, and verify:
+
+```powershell
+agy -p /usage --output-format json
+```
+
 The installer and build pins are kept in [`scripts/dependency-versions.ps1`](scripts/dependency-versions.ps1).
 
-If `uv` is missing, both the installer and packaging script stop and print the official installation page plus the
-official Windows package-manager command. They do not download or execute a remote installation script.
+If `uv` or `agy` is missing, the installer prints the official installation guidance. Neither the installer nor the packaging script downloads or executes a remote installation script.
 
 ## Run
 
@@ -108,12 +119,12 @@ and packaging; there are no root-level PowerShell or CMD launchers.
 
 The widget is configured to:
 
-- show only while the focused app is `codex.exe`, or `ChatGPT.exe` with a `Codex`/`ChatGPT Codex` title; Store packaging uses the constrained title fallback
+- show only while the focused app is `codex.exe`, `chatgpt.exe` (ChatGPT desktop or Microsoft Store `OpenAI.Codex`), or `antigravity.exe`; Store/container windows use constrained title fallbacks (`Codex`, `ChatGPT Codex`, `ChatGPT`, or `Antigravity` / `<workspace> - Antigravity`, excluding browser tabs)
 - remember its last dragged position
 - clamp restored positions to the current monitor work area
 - preserve the last known good position separately from the most recent attempt
 - fall back to a centered position when no valid saved location exists
-- refresh automatically every 5 minutes
+- refresh both providers concurrently every 5 minutes, isolating errors per provider
 - hide for 20 seconds when you right-click it, so you can click whatever is behind it
 
 The most useful switches live near the top of `codex_usage_widget.py`:
@@ -127,7 +138,18 @@ CODEX_WINDOW_TITLE_PATTERNS = (
     r"^codex(?:\s|$)",
     r"^chatgpt\s+codex(?:\s|$)",
 )
-CODEX_PACKAGE_MARKER = "\\windowsapps\\openai.codex_"
+CHATGPT_WINDOW_TITLE_PATTERNS = (
+    r"^chatgpt$",
+)
+ANTIGRAVITY_WINDOW_TITLE_PATTERNS = (
+    r"^antigravity$",
+    r".+\s[-–—]\s+antigravity(?:\s+\[.*\])?$",
+)
+TARGET_PROCESS_NAMES = {
+    "codex.exe",
+    "chatgpt.exe",
+    "antigravity.exe",
+}
 ```
 
 The saved window position is written to:
@@ -173,7 +195,7 @@ That uses the pinned PyInstaller version through `uvx` (or `uv tool run`) and wr
 dist\CodexUsageWidget.exe
 ```
 
-Even with the standalone widget executable, the target machine still needs Codex login state and a working `codex-cli-usage` install unless the widget is later changed to call Codex's usage endpoint directly.
+Even with the standalone widget executable, the target machine still needs Codex login state and a working `codex-cli-usage` install (plus the `agy` CLI for the Antigravity section) unless the widget is later changed to call usage endpoints directly.
 
 For the v1.0.0 standalone distribution workflow, run the installer check and `.\scripts\build-exe.ps1` on the build machine,
 then distribute `dist\CodexUsageWidget.exe` as the executable release artifact. The generated `build/`, `dist/`, and
@@ -200,12 +222,12 @@ check, confirm `codex-cli-usage json` returns usage data on the target machine, 
 
 ## Credits
 
-Usage data is provided by [`wakamex/codex-cli-usage`](https://github.com/wakamex/codex-cli-usage), published on PyPI as `codex-cli-usage`.
+Codex usage data is provided by [`wakamex/codex-cli-usage`](https://github.com/wakamex/codex-cli-usage), published on PyPI as `codex-cli-usage`.
 
-That project discovers and reads Codex rate-limit data from the same Codex/ChatGPT backend usage flow used by Codex tooling, and exposes it as terminal, statusline, daemon, and JSON output.
+Antigravity usage data is provided by Google's official [`agy` CLI](https://antigravity.google/docs/cli/reference.md).
 
-This widget is a Windows/Tkinter display layer on top of that tool. It does not vendor or copy `codex-cli-usage` source code.
+This widget is a Windows/Tkinter display layer on top of those tools. It does not vendor or copy `codex-cli-usage` or `agy` source code.
 
 ## Notes
 
-`codex-cli-usage` reports utilization percentages. This widget flips those values to show Codex-style remaining percentages.
+`codex-cli-usage` reports utilization percentages; this widget flips those values to show Codex-style remaining percentages. `agy -p /usage --output-format json` reports grouped quota buckets with `remaining_fraction` (`0.0–1.0`) and `reset_time`; the widget selects the `Gemini Models` group, converts the `5h` and `weekly` bucket fractions to `0–100%` remaining values, and treats epoch placeholder timestamps (`1970-01-01T00:00:00Z`) as `--`.

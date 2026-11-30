@@ -1,18 +1,25 @@
 # Project State
 
-_Snapshot: 2026-09-09. Based on the v1.0.0 release candidate, checkpoint history through `ac5f81f`, and the repository configuration. GitHub lifecycle state is tracked externally by PR #4 and issue #3._
+_Snapshot: 2026-11-30 (`v1.1.0`, branch `feat/antigravity-usage-tracking`). Prior v1.0.0 baseline checkpoint history through `ac5f81f`._
 
 ## Purpose
 
-The Codex Usage Widget is a small Windows always-on-top widget that displays Codex-style remaining usage for the 5-hour and weekly windows, reset information, plan, and refresh time while Codex is in focus.
+The Codex Usage Widget is a small Windows always-on-top widget that displays Codex and Antigravity remaining usage for the 5-hour and weekly windows, reset information, plans, and refresh time while Codex, ChatGPT desktop, or Antigravity is in focus.
 
 ## Status and maturity
 
-Usable v1.0.0 utility. The main feature path, visible version label, cleaned Windows launcher layout, reliability fixes,
-automated validation, Windows CI configuration, and supported manual sign-off are implemented. The standalone release
-artifact remains out of Git history and is attached only to the published GitHub release.
+Feature-complete `v1.1.0` dual-provider update on branch `feat/antigravity-usage-tracking`. Dual-provider fetching/normalization using Google's official `agy` CLI (`agy -p /usage --output-format json`), stacked color-coded UI (`Codex` + `Antigravity`), expanded focus detection, non-destructive `agy` installer check, automated test coverage, and synchronized documentation are implemented in the working tree.
 
-## Completed
+## Completed (v1.1.0 dual-provider feature)
+
+- Concurrent `load_all_usage()` loader combining `codex-cli-usage json` and `agy -p /usage --output-format json` (`ANTIGRAVITY_TIMEOUT_SECONDS = 20`, with fallback caches and per-provider error isolation).
+- `find_antigravity_command()` Windows discovery (`PATH`, `%LOCALAPPDATA%\agy\bin\agy.exe`, `%USERPROFILE%\.local\bin\agy.exe`, `%LOCALAPPDATA%\Programs\antigravity\bin\agy.exe`) and `normalize_antigravity_usage()` (`command.data.groups[].buckets[]`, Gemini group selection, `0.0–1.0` `remaining_fraction` conversion, epoch `1970-01-01T00:00:00Z` -> `"--"`, and Codex-style window key fallback).
+- Stacked color-coded Tkinter panel (`BASE_WIDTH = 420`, `BASE_HEIGHT = 305`, `CODEX_ACCENT = "#4ade80"`, `ANTIGRAVITY_ACCENT = "#60a5fa"`) with independent Codex and Antigravity sections and partial-availability status reporting.
+- Expanded `target_app_has_focus()` supporting `codex.exe`, `chatgpt.exe`, and `antigravity.exe` with constrained Store/container title patterns (`CODEX_WINDOW_TITLE_PATTERNS`, `CHATGPT_WINDOW_TITLE_PATTERNS`, `ANTIGRAVITY_WINDOW_TITLE_PATTERNS`) that exclude browser tabs.
+- `v1.1.0` runtime/metadata bump (`pyproject.toml`, `APP_VERSION`) and non-destructive `agy` check/smoke-test in `scripts/install-windows.ps1` (without npm `antigravity-usage` or remote bootstrap scripts).
+- Synchronized `README.md`, `docs/Architecture.md`, `docs/ProjectState.md`, `docs/tickets/antigravity-usage-tracking/contract.md`, and packaging/runtime automated tests.
+
+## Completed (v1.0.0 baseline)
 
 - Tkinter widget with always-on-top, borderless dark-panel presentation.
 - 5-hour and weekly usage display, reset formatting, plan display, and refresh status.
@@ -36,12 +43,11 @@ artifact remains out of Git history and is attached only to the published GitHub
 
 ## Remaining work and known limitations
 
-- The widget depends on Codex login state and the external `codex-cli-usage` tool; it does not call a documented Codex usage endpoint directly.
-- Usage JSON normalization is heuristic because it accepts several possible field names/shapes.
+- The widget depends on Codex login state + `codex-cli-usage`, and optionally Google's official `agy` CLI for Antigravity tracking; it does not call provider usage endpoints directly.
+- Usage JSON normalization is heuristic for Codex and extracts the `Gemini Models` `5h`/`weekly` buckets from `agy -p /usage --output-format json` for Antigravity.
 - Tkinter, Windows APIs, monitor behavior, and launcher/runtime selection are platform-specific.
 - The standalone executable workflow is documented: run `scripts/install-windows.ps1`, then `scripts/build-exe.ps1`, and
-  distribute the resulting `dist\CodexUsageWidget.exe`. The target machine still needs Codex login state and
-  `codex-cli-usage`.
+  distribute the resulting `dist\CodexUsageWidget.exe`. The target machine still needs Codex login state/`codex-cli-usage` and (for Antigravity) `agy`.
 - Generated build, distribution, specification, runtime-state, cache, and temporary validation artifacts remain ignored
   and are removed from the working tree after release publication when no longer needed.
 
@@ -70,3 +76,7 @@ usage-data source.
 
 1. Complete the v1.0.0 GitHub review, merge, tag, and publication workflow tracked by PR #4 and issue #3.
 2. Keep the README, continuity docs, and CI workflow synchronized when runtime or packaging behavior changes.
+
+## Future Improvements (Backlog — Not Yet Implemented)
+
+- **Context-aware active-provider view with quick expand/collapse:** Automatically highlight or show only the limits for whichever app is currently in focus (e.g., Codex limits when Codex/ChatGPT is active, Antigravity limits when Antigravity is active), with a lightweight one-click control (such as a compact color-coded toggle/bar or clickable minimize/maximize per provider tile) to expand the non-active provider's limits on demand.

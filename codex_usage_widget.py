@@ -1,4 +1,5 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import logging
@@ -25,22 +26,39 @@ from urllib.parse import urlsplit
 REFRESH_SECONDS = 5 * 60
 REFRESH_RETRY_SECONDS = 3
 VISIBILITY_CHECK_MS = 250
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 VERSION_LABEL_TEXT = f"v {APP_VERSION}"
-# The Microsoft Store app's foreground process is not reliably observable.
-# CODEX_WINDOW_TITLE_PATTERNS provides the constrained fallback needed for it.
+# Microsoft Store apps' foreground processes are not always observable.
+# TARGET_WINDOW_TITLE_PATTERNS provides the constrained fallback needed for them.
 SHOW_ONLY_WHEN_CODEX_FOCUSED = True
+SHOW_ONLY_WHEN_TARGET_FOCUSED = SHOW_ONLY_WHEN_CODEX_FOCUSED
 HIDE_ON_HOVER = False
 RIGHT_CLICK_HIDE_SECONDS = 20
 # Microsoft Store apps can deny foreground process-path queries. Only accept
-# titles that identify the Codex app, rather than any title containing codex.
+# titles that identify Codex, ChatGPT desktop, or Antigravity (not browser tabs).
 CODEX_WINDOW_TITLE_PATTERNS = (
     r"^codex(?:\s|$)",
     r"^chatgpt\s+codex(?:\s|$)",
 )
-CODEX_PACKAGE_MARKER = "\\windowsapps\\openai.codex_"
+CHATGPT_WINDOW_TITLE_PATTERNS = (
+    r"^chatgpt$",
+)
+ANTIGRAVITY_WINDOW_TITLE_PATTERNS = (
+    r"^antigravity$",
+    r".+\s[-–—]\s+antigravity(?:\s+\[.*\])?$",
+)
+TARGET_WINDOW_TITLE_PATTERNS = (
+    CODEX_WINDOW_TITLE_PATTERNS
+    + CHATGPT_WINDOW_TITLE_PATTERNS
+    + ANTIGRAVITY_WINDOW_TITLE_PATTERNS
+)
+TARGET_PROCESS_NAMES = {
+    "codex.exe",
+    "chatgpt.exe",
+    "antigravity.exe",
+}
 BASE_WIDTH = 420
-BASE_HEIGHT = 190
+BASE_HEIGHT = 305
 BASE_SCREEN_WIDTH = 1920
 MAX_SIDEBAR_WIDTH = 292
 MIN_SCALE = 0.68
@@ -51,6 +69,9 @@ BORDER = "#44474d"
 TEXT = "#f2f2f2"
 MUTED = "#a8a8ad"
 ERROR = "#ffb4a8"
+CODEX_ACCENT = "#4ade80"
+ANTIGRAVITY_ACCENT = "#60a5fa"
+DIVIDER = "#3a3d42"
 STATE_FILE_NAME = "codex_usage_widget_state.json"
 APP_STATE_DIRECTORY = "CodexUsageWidget"
 SOURCE_STATE_PATH = Path(__file__).with_name(STATE_FILE_NAME)
@@ -62,6 +83,10 @@ PROXY_ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "http
 USAGE_TIMEOUT_SECONDS = 10
 USAGE_MAX_ATTEMPTS = 2
 USAGE_COMMAND_NAME = "codex-cli-usage"
+ANTIGRAVITY_COMMAND_NAME = "agy"
+ANTIGRAVITY_COMMAND_ARGS = ("-p", "/usage", "--output-format", "json")
+ANTIGRAVITY_TIMEOUT_SECONDS = 20
+ANTIGRAVITY_CACHE_PATH = Path.home() / ".gemini" / "antigravity" / "usage-limits.json"
 INSTANCE_MUTEX_NAME = r"Local\CodexUsageWidget"
 ERROR_ALREADY_EXISTS = 183
 DIAGNOSTIC_LOCK = threading.Lock()
@@ -149,21 +174,29 @@ def active_window_title():
     return buffer.value
 
 
+def active_process_id():
+    if user32 is None:
+        return None
+
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+
+    process_id = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+    return process_id.value or None
+
+
 def active_process_path():
     if user32 is None or kernel32 is None:
         return ""
 
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return ""
-
-    process_id = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
-    if not process_id.value:
+    process_id = active_process_id()
+    if not process_id:
         return ""
 
     try:
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, process_id.value)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, process_id)
     except OSError:
         return ""
     if not handle:
@@ -191,11 +224,11 @@ def cursor_position():
     return point.x, point.y
 
 
-def codex_has_focus():
+def target_app_has_focus():
     if not SHOW_ONLY_WHEN_CODEX_FOCUSED:
         return True
     title = (active_window_title() or "").strip().lower()
-    if any(match(pattern, title) for pattern in CODEX_WINDOW_TITLE_PATTERNS):
+    if any(match(pattern, title) for pattern in TARGET_WINDOW_TITLE_PATTERNS):
         return True
 
     try:
@@ -204,11 +237,11 @@ def codex_has_focus():
         return False
 
     process_name = Path(process_path).name
-    if process_name == "codex.exe":
-        return True
-    if process_name == "chatgpt.exe" and CODEX_PACKAGE_MARKER in process_path:
-        return True
-    return False
+    return process_name in TARGET_PROCESS_NAMES
+
+
+def codex_has_focus():
+    return target_app_has_focus()
 
 
 def state_path():
@@ -634,6 +667,168 @@ def normalize_usage(data):
     }
 
 
+def _extract_plan(data, keys):
+    for key in keys:
+        value = data.get(key)
+        if value is not None:
+            cleaned = str(value).strip()
+            if cleaned:
+                return cleaned.title()
+    return ""
+
+
+def _format_antigravity_reset(value, *, always_show_time=False):
+    if value is None or isinstance(value, bool):
+        return "--"
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return "--"
+        timestamp = value / 1000 if value > 10_000_000_000 else value
+        if timestamp <= 0:
+            return "--"
+        return format_reset(value, always_show_time=always_show_time)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return "--"
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return format_reset(text, always_show_time=always_show_time)
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+        if parsed.timestamp() <= 0:
+            return "--"
+        return format_reset(text, always_show_time=always_show_time)
+    return format_reset(value, always_show_time=always_show_time)
+
+
+def _extract_antigravity_groups(data):
+    command = data.get("command")
+    if isinstance(command, dict):
+        command_data = command.get("data")
+        if isinstance(command_data, dict) and isinstance(command_data.get("groups"), list):
+            return command_data["groups"]
+    nested_data = data.get("data")
+    if isinstance(nested_data, dict) and isinstance(nested_data.get("groups"), list):
+        return nested_data["groups"]
+    groups = data.get("groups")
+    return groups if isinstance(groups, list) else None
+
+
+def _bucket_matches(bucket, window_name, *tokens):
+    if not isinstance(bucket, dict):
+        return False
+    window = str(bucket.get("window") or "").strip().lower()
+    if window == window_name:
+        return True
+    ident = f"{bucket.get('id') or ''} {bucket.get('name') or ''}".lower()
+    return any(token in ident for token in tokens)
+
+
+def normalize_antigravity_usage(data):
+    """Normalize an agy /usage JSON snapshot into widget display fields."""
+    empty = {
+        "plan": "",
+        "session_percent": None,
+        "session_reset": "--",
+        "weekly_percent": None,
+        "weekly_reset": "--",
+    }
+    if not isinstance(data, dict):
+        return empty
+
+    plan = _extract_plan(data, ("planType", "plan", "account_plan", "subscription"))
+    if not plan:
+        command = data.get("command")
+        for container in (
+            command.get("data") if isinstance(command, dict) else None,
+            data.get("data"),
+        ):
+            if isinstance(container, dict):
+                plan = _extract_plan(container, ("planType", "plan", "account_plan", "subscription"))
+                if plan:
+                    break
+
+    session_keys = ("primary_window", "primary", "session", "five_hour", "5h")
+    weekly_keys = ("secondary_window", "secondary", "weekly", "week", "7d")
+    if any(key in data for key in session_keys) or any(key in data for key in weekly_keys):
+        session_percent, session_reset = None, "--"
+        for key in session_keys:
+            if key in data:
+                session_percent = find_percent(data[key])
+                session_reset = format_reset(data[key], always_show_time=True)
+                break
+
+        weekly_percent, weekly_reset = None, "--"
+        for key in weekly_keys:
+            if key in data:
+                weekly_percent = find_percent(data[key])
+                weekly_reset = format_reset(data[key])
+                break
+
+        return {
+            "plan": plan,
+            "session_percent": session_percent,
+            "session_reset": session_reset,
+            "weekly_percent": weekly_percent,
+            "weekly_reset": weekly_reset,
+        }
+
+    groups = _extract_antigravity_groups(data)
+    if not groups:
+        return {**empty, "plan": plan}
+
+    dict_groups = [group for group in groups if isinstance(group, dict)]
+    if not dict_groups:
+        return {**empty, "plan": plan}
+
+    selected_group = next(
+        (group for group in dict_groups if "gemini" in str(group.get("name") or "").lower()),
+        dict_groups[0],
+    )
+    raw_buckets = selected_group.get("buckets")
+    buckets = raw_buckets if isinstance(raw_buckets, list) else []
+
+    session_bucket = next(
+        (bucket for bucket in buckets if _bucket_matches(bucket, "5h", "5h", "five hour")),
+        None,
+    )
+    weekly_bucket = next(
+        (bucket for bucket in buckets if _bucket_matches(bucket, "weekly", "weekly")),
+        None,
+    )
+
+    session_percent = (
+        parse_percent(session_bucket.get("remaining_fraction"), fraction=True)
+        if session_bucket is not None
+        else None
+    )
+    session_reset = (
+        _format_antigravity_reset(session_bucket.get("reset_time"), always_show_time=True)
+        if session_bucket is not None
+        else "--"
+    )
+    weekly_percent = (
+        parse_percent(weekly_bucket.get("remaining_fraction"), fraction=True)
+        if weekly_bucket is not None
+        else None
+    )
+    weekly_reset = (
+        _format_antigravity_reset(weekly_bucket.get("reset_time"), always_show_time=False)
+        if weekly_bucket is not None
+        else "--"
+    )
+
+    return {
+        "plan": plan,
+        "session_percent": session_percent,
+        "session_reset": session_reset,
+        "weekly_percent": weekly_percent,
+        "weekly_reset": weekly_reset,
+    }
+
+
 def unavailable_local_proxy(value):
     if not value:
         return False
@@ -701,6 +896,21 @@ def usage_process_environment():
     return environment
 
 
+def _first_existing_file(candidates):
+    seen = set()
+    for candidate in candidates:
+        key = os.path.normcase(str(candidate))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def find_usage_command():
     command = shutil.which(USAGE_COMMAND_NAME)
     if command or sys.platform != "win32":
@@ -731,23 +941,30 @@ def find_usage_command():
         )
     )
 
-    seen = set()
-    for candidate in candidates:
-        key = os.path.normcase(str(candidate))
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            if candidate.is_file():
-                return str(candidate)
-        except OSError:
-            continue
-    return None
+    return _first_existing_file(candidates)
 
 
-def load_usage():
-    command = find_usage_command()
+def find_antigravity_command():
+    """Locate the agy CLI on PATH or standard Windows install paths."""
+    command = shutil.which(ANTIGRAVITY_COMMAND_NAME)
+    if command or sys.platform != "win32":
+        return command
 
+    home = Path.home()
+    user_profile = Path(os.environ.get("USERPROFILE") or home)
+    local_app_data = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+    candidates = (
+        local_app_data / "agy" / "bin" / f"{ANTIGRAVITY_COMMAND_NAME}.exe",
+        user_profile / ".local" / "bin" / f"{ANTIGRAVITY_COMMAND_NAME}.exe",
+        local_app_data / "Programs" / "antigravity" / "bin" / f"{ANTIGRAVITY_COMMAND_NAME}.exe",
+    )
+
+    return _first_existing_file(candidates)
+
+
+def _load_usage_json(
+    command, subcommand_args, cache_path_or_factory, missing_message, *, timeout=USAGE_TIMEOUT_SECONDS
+):
     if command:
         startupinfo = None
         creationflags = 0
@@ -761,16 +978,16 @@ def load_usage():
         for attempt in range(USAGE_MAX_ATTEMPTS):
             try:
                 result = subprocess.run(
-                    [command, "json"],
+                    [command, *subcommand_args],
                     capture_output=True,
                     text=True,
-                    timeout=USAGE_TIMEOUT_SECONDS,
+                    timeout=timeout,
                     check=True,
                     env=usage_process_environment(),
                     startupinfo=startupinfo,
                     creationflags=creationflags,
                 )
-                return normalize_usage(json.loads(result.stdout))
+                return json.loads(result.stdout)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
                 last_error = exc
                 if attempt == 0:
@@ -778,11 +995,56 @@ def load_usage():
 
         raise last_error
 
-    cache_path = Path.home() / ".codex" / "usage-limits.json"
+    cache_path = cache_path_or_factory() if callable(cache_path_or_factory) else cache_path_or_factory
     if cache_path.exists():
-        return normalize_usage(json.loads(cache_path.read_text(encoding="utf-8")))
+        return json.loads(cache_path.read_text(encoding="utf-8"))
 
-    raise RuntimeError("No usage data yet. Install codex-cli-usage, then run codex-cli-usage json.")
+    raise RuntimeError(missing_message)
+
+
+def load_usage():
+    return normalize_usage(
+        _load_usage_json(
+            find_usage_command(),
+            ("json",),
+            lambda: Path.home() / ".codex" / "usage-limits.json",
+            "No usage data yet. Install codex-cli-usage, then run codex-cli-usage json.",
+        )
+    )
+
+
+def load_antigravity_usage():
+    """Load and normalize Antigravity usage from the agy CLI or local fallback cache."""
+    return normalize_antigravity_usage(
+        _load_usage_json(
+            find_antigravity_command(),
+            ANTIGRAVITY_COMMAND_ARGS,
+            lambda: ANTIGRAVITY_CACHE_PATH,
+            "No Antigravity usage data yet. Install the Antigravity CLI (agy), then run agy -p /usage --output-format json.",
+            timeout=ANTIGRAVITY_TIMEOUT_SECONDS,
+        )
+    )
+
+
+def load_all_usage():
+    """Load Codex and Antigravity usage concurrently with per-provider error isolation."""
+    providers = (
+        ("codex", load_usage, "refresh_codex"),
+        ("antigravity", load_antigravity_usage, "refresh_antigravity"),
+    )
+    results = {}
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = {
+            key: (executor.submit(loader), phase)
+            for key, loader, phase in providers
+        }
+        for key, (future, phase) in futures.items():
+            try:
+                results[key] = {"usage": future.result(), "error": None}
+            except Exception as exc:
+                write_diagnostic(phase, exc, (state_path(),))
+                results[key] = {"usage": None, "error": exc}
+    return results
 
 
 class UsageWidget:
@@ -791,7 +1053,7 @@ class UsageWidget:
         self.scale = self.display_scale()
         self.width = self.s(BASE_WIDTH)
         self.height = self.s(BASE_HEIGHT)
-        self.root.title("Codex Usage")
+        self.root.title("Usage Limits")
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
         self.root.overrideredirect(True)
@@ -808,8 +1070,7 @@ class UsageWidget:
         self.canvas.pack(fill=BOTH, expand=True)
         rounded_rect(self.canvas, 1, 1, self.width - 2, self.height - 2, self.s(18), fill=PANEL, outline=BORDER, width=1)
 
-        self.title = self.make_label("Codex Usage", 22, 20, font=self.font(14, "bold"))
-        self.plan = self.make_label("", 170, 22, font=self.font(9), fg=MUTED)
+        self.title = self.make_label("Usage Limits", 22, 16, font=self.font(13, "bold"))
         self.version_label = Label(
             self.root,
             text=VERSION_LABEL_TEXT,
@@ -820,23 +1081,11 @@ class UsageWidget:
         )
         self.canvas.create_window(
             self.width - self.s(44),
-            self.s(22),
+            self.s(18),
             window=self.version_label,
             anchor="ne",
         )
         self.drag_handles.append(self.version_label)
-        self.status = self.make_label("Loading...", 22, 140, font=self.font(8), fg=MUTED)
-        self.status.configure(wraplength=self.s(130), justify="left")
-        self.hint = self.make_label("Right-click\nto hide 20s", 210, 132, font=self.font(8), fg=MUTED)
-        self.hint.configure(justify="center", wraplength=self.s(62))
-
-        self.make_label("5h", 48, 60, font=self.font(12, "bold"))
-        self.session_percent = self.make_label("--", 242, 60, font=self.font(12, "bold"), anchor="e", width=4)
-        self.session_reset = self.make_label("--", 290, 60, font=self.font(11), fg=MUTED, anchor="w", width=8)
-
-        self.make_label("Weekly", 48, 98, font=self.font(12, "bold"))
-        self.weekly_percent = self.make_label("--", 242, 98, font=self.font(12, "bold"), anchor="e", width=4)
-        self.weekly_reset = self.make_label("--", 290, 98, font=self.font(11), fg=MUTED, anchor="w", width=8)
 
         self.close_button = Button(
             self.root,
@@ -850,7 +1099,43 @@ class UsageWidget:
             command=self.close,
             font=self.font(10),
         )
-        self.canvas.create_window(self.width - self.s(28), self.s(22), window=self.close_button, width=self.s(22), height=self.s(22))
+        self.canvas.create_window(self.width - self.s(28), self.s(20), window=self.close_button, width=self.s(22), height=self.s(22))
+
+        self.canvas.create_rectangle(self.s(18), self.s(52), self.s(22), self.s(132), fill=CODEX_ACCENT, outline="")
+        self.make_label("Codex", 32, 48, font=self.font(10, "bold"), fg=CODEX_ACCENT)
+        self.codex_plan = self.make_label("", 115, 49, font=self.font(9), fg=MUTED)
+        self.plan = self.codex_plan
+
+        self.make_label("5h", 36, 74, font=self.font(11, "bold"))
+        self.session_percent = self.make_label("--", 242, 74, font=self.font(11, "bold"), fg=CODEX_ACCENT, anchor="e", width=4)
+        self.session_reset = self.make_label("--", 290, 74, font=self.font(10), fg=MUTED, anchor="w", width=8)
+
+        self.make_label("Weekly", 36, 104, font=self.font(11, "bold"))
+        self.weekly_percent = self.make_label("--", 242, 104, font=self.font(11, "bold"), fg=CODEX_ACCENT, anchor="e", width=4)
+        self.weekly_reset = self.make_label("--", 290, 104, font=self.font(10), fg=MUTED, anchor="w", width=8)
+
+        self.canvas.create_line(self.s(20), self.s(146), self.width - self.s(20), self.s(146), fill=DIVIDER, width=1)
+
+        self.canvas.create_rectangle(self.s(18), self.s(160), self.s(22), self.s(240), fill=ANTIGRAVITY_ACCENT, outline="")
+        self.make_label("Antigravity", 32, 156, font=self.font(10, "bold"), fg=ANTIGRAVITY_ACCENT)
+        self.antigravity_plan = self.make_label("", 140, 157, font=self.font(9), fg=MUTED)
+
+        self.make_label("5h", 36, 182, font=self.font(11, "bold"))
+        self.antigravity_session_percent = self.make_label(
+            "--", 242, 182, font=self.font(11, "bold"), fg=ANTIGRAVITY_ACCENT, anchor="e", width=4
+        )
+        self.antigravity_session_reset = self.make_label("--", 290, 182, font=self.font(10), fg=MUTED, anchor="w", width=8)
+
+        self.make_label("Weekly", 36, 212, font=self.font(11, "bold"))
+        self.antigravity_weekly_percent = self.make_label(
+            "--", 242, 212, font=self.font(11, "bold"), fg=ANTIGRAVITY_ACCENT, anchor="e", width=4
+        )
+        self.antigravity_weekly_reset = self.make_label("--", 290, 212, font=self.font(10), fg=MUTED, anchor="w", width=8)
+
+        self.status = self.make_label("Loading...", 22, 258, font=self.font(8), fg=MUTED)
+        self.status.configure(wraplength=self.s(155), justify="left")
+        self.hint = self.make_label("Right-click\nto hide 20s", 210, 256, font=self.font(8), fg=MUTED)
+        self.hint.configure(justify="center", wraplength=self.s(62))
 
         self.refresh_button = Button(
             self.root,
@@ -864,13 +1149,18 @@ class UsageWidget:
             command=self.refresh_async,
             font=self.font(8),
         )
-        self.canvas.create_window(self.width - self.s(58), self.s(150), window=self.refresh_button, width=self.s(60), height=self.s(22))
+        self.canvas.create_window(self.width - self.s(58), self.s(272), window=self.refresh_button, width=self.s(60), height=self.s(22))
 
         self.drag_x = 0
         self.drag_y = 0
+        self.drag_offset_x = 0
+        self.drag_offset_y = 0
+        self.dragging = False
         self.hidden_for_hover = False
         self.hidden_until = 0
         self.last_bounds = None
+        self.last_codex_usage = None
+        self.last_antigravity_usage = None
         self.last_usage = None
         self.refreshing = False
         self.closing = False
@@ -900,6 +1190,12 @@ class UsageWidget:
         current = geometry_from_state(state)
         last_good = geometry_from_state(state.get("last_good")) if isinstance(state, dict) else None
         work_area = work_area_for_point((current["x"], current["y"])) if current else work_area_for_point()
+
+        if current is not None:
+            current = {**current, "width": self.width, "height": self.height, "scale": getattr(self, "scale", current["scale"])}
+        if last_good is not None:
+            last_good = {**last_good, "width": self.width, "height": self.height, "scale": getattr(self, "scale", last_good["scale"])}
+
         selected = clamp_geometry_to_work_area(current, work_area) if current else None
 
         if selected is None:
@@ -926,15 +1222,31 @@ class UsageWidget:
         widget.bind("<Enter>", self.hide_for_hover)
 
     def start_drag(self, event):
+        self.dragging = True
         self.drag_x = event.x
         self.drag_y = event.y
+        x_root = getattr(event, "x_root", None)
+        y_root = getattr(event, "y_root", None)
+        if x_root is not None and y_root is not None:
+            self.drag_offset_x = x_root - self.root.winfo_x()
+            self.drag_offset_y = y_root - self.root.winfo_y()
+        else:
+            self.drag_offset_x = None
+            self.drag_offset_y = None
 
     def drag(self, event):
-        x = self.root.winfo_x() + event.x - self.drag_x
-        y = self.root.winfo_y() + event.y - self.drag_y
+        x_root = getattr(event, "x_root", None)
+        y_root = getattr(event, "y_root", None)
+        if x_root is not None and y_root is not None and getattr(self, "drag_offset_x", None) is not None:
+            x = x_root - self.drag_offset_x
+            y = y_root - self.drag_offset_y
+        else:
+            x = self.root.winfo_x() + event.x - self.drag_x
+            y = self.root.winfo_y() + event.y - self.drag_y
         self.root.geometry(f"+{x}+{y}")
 
     def save_position(self, _event=None):
+        self.dragging = False
         geometry = {
             "x": self.root.winfo_x(),
             "y": self.root.winfo_y(),
@@ -988,7 +1300,9 @@ class UsageWidget:
         self.root.withdraw()
 
     def update_visibility(self):
-        focused = codex_has_focus()
+        dragging = getattr(self, "dragging", False)
+        self_focused = active_process_id() == os.getpid()
+        focused = dragging or self_focused or target_app_has_focus()
         timed_hidden = time.time() < self.hidden_until
         hover_blocked = self.hidden_for_hover and self.cursor_inside_last_bounds()
 
@@ -1012,18 +1326,87 @@ class UsageWidget:
     def set_status(self, message, error=False):
         self.status.configure(text=message, fg=ERROR if error else MUTED)
 
-    def apply_usage(self, usage):
-        self.last_usage = usage
+    def _apply_provider_labels(self, usage, plan_attrs, session_pct_attr, weekly_pct_attr, session_reset_attr, weekly_reset_attr):
         plan = usage.get("plan", "")
-        self.plan.configure(text=plan)
+        updated = []
+        for attr in plan_attrs:
+            label = getattr(self, attr, None)
+            if label is not None and label not in updated:
+                label.configure(text=plan)
+                updated.append(label)
 
         session = usage.get("session_percent")
         weekly = usage.get("weekly_percent")
-        self.session_percent.configure(text=f"{session}%" if session is not None else "--")
-        self.weekly_percent.configure(text=f"{weekly}%" if weekly is not None else "--")
-        self.session_reset.configure(text=usage.get("session_reset") or "--")
-        self.weekly_reset.configure(text=usage.get("weekly_reset") or "--")
+        for attr, text in (
+            (session_pct_attr, f"{session}%" if session is not None else "--"),
+            (weekly_pct_attr, f"{weekly}%" if weekly is not None else "--"),
+            (session_reset_attr, usage.get("session_reset") or "--"),
+            (weekly_reset_attr, usage.get("weekly_reset") or "--"),
+        ):
+            label = getattr(self, attr, None)
+            if label is not None:
+                label.configure(text=text)
+
+    def apply_codex_usage(self, usage):
+        self.last_codex_usage = usage
+        self.last_usage = usage
+        self._apply_provider_labels(
+            usage,
+            ("codex_plan", "plan"),
+            "session_percent",
+            "weekly_percent",
+            "session_reset",
+            "weekly_reset",
+        )
+
+    def apply_antigravity_usage(self, usage):
+        self.last_antigravity_usage = usage
+        self._apply_provider_labels(
+            usage,
+            ("antigravity_plan",),
+            "antigravity_session_percent",
+            "antigravity_weekly_percent",
+            "antigravity_session_reset",
+            "antigravity_weekly_reset",
+        )
+
+    def apply_usage(self, usage):
+        self.apply_codex_usage(usage)
         self.set_status("Updated " + datetime.now().strftime("%I:%M %p").lstrip("0"))
+
+    def apply_all_usage(self, results):
+        codex_result = results.get("codex") or {}
+        ag_result = results.get("antigravity") or {}
+        codex_usage = codex_result.get("usage")
+        codex_error = codex_result.get("error")
+        ag_usage = ag_result.get("usage")
+        ag_error = ag_result.get("error")
+
+        if codex_usage is not None:
+            self.apply_codex_usage(codex_usage)
+        if ag_usage is not None:
+            self.apply_antigravity_usage(ag_usage)
+
+        codex_ok = codex_usage is not None and codex_error is None
+        ag_ok = ag_usage is not None and ag_error is None
+        timestamp = datetime.now().strftime("%I:%M %p").lstrip("0")
+
+        if codex_ok and ag_ok:
+            self.set_status(f"Updated {timestamp}", error=False)
+        elif codex_ok:
+            self.set_status(f"Updated {timestamp}\nAntigravity unavailable", error=True)
+        elif ag_ok:
+            self.set_status(f"Updated {timestamp}\nCodex unavailable", error=True)
+        else:
+            has_cached = bool(
+                getattr(self, "last_codex_usage", None)
+                or getattr(self, "last_antigravity_usage", None)
+                or getattr(self, "last_usage", None)
+            )
+            if has_cached:
+                self.set_status("Refresh failed\nlast data shown", error=True)
+            else:
+                self.apply_refresh_error(codex_error or ag_error)
 
     def refresh_async(self):
         if self.refreshing:
@@ -1051,7 +1434,11 @@ class UsageWidget:
         return True
 
     def apply_refresh_error(self, exc):
-        if self.last_usage:
+        if (
+            getattr(self, "last_codex_usage", None)
+            or getattr(self, "last_antigravity_usage", None)
+            or getattr(self, "last_usage", None)
+        ):
             self.set_status("Refresh failed\nlast data shown", error=True)
             return
 
@@ -1065,13 +1452,13 @@ class UsageWidget:
 
     def refresh_worker(self):
         try:
-            usage = load_usage()
+            results = load_all_usage()
         except Exception as exc:
             write_diagnostic("refresh", exc, (state_path(),))
             self.schedule_ui_callback(lambda: self.apply_refresh_error(exc))
             self.schedule_ui_callback(self.finish_refresh)
             return
-        self.schedule_ui_callback(lambda: self.apply_usage(usage))
+        self.schedule_ui_callback(lambda: self.apply_all_usage(results))
         self.schedule_ui_callback(self.finish_refresh)
 
     def schedule_refresh(self):
