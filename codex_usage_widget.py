@@ -2364,7 +2364,7 @@ def main(argv=None):
         widget.run()
     finally:
         instance_lock.release()
-    if widget.relaunch_requested:
+    if getattr(widget, "relaunch_requested", False):
         subprocess.Popen([sys.executable, *sys.argv], close_fds=True)
 
 
