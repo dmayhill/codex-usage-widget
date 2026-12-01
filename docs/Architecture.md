@@ -18,11 +18,11 @@ PowerShell, CMD, and VBScript files provide installation, launch, debug, reset, 
 ## Important files
 
 - `codex_usage_widget.py`: application entry point and all widget, Windows API, dual-provider usage parsing, persistence, and refresh logic.
-- `scripts/start-codex-usage-widget.ps1`: removes incompatible Tcl/Tk environment overrides, selects a Python runtime, and starts the widget from the repository root; the application’s named mutex prevents duplicate instances.
+- `scripts/start-codex-usage-widget.ps1`: removes incompatible Tcl/Tk environment overrides, selects a Python runtime with Pillow and pystray, and starts the widget from the repository root; the application’s named mutex prevents duplicate instances.
 - `start-codex-usage-widget.vbs`: starts the PowerShell launcher hidden for normal use.
 - `scripts/start-codex-usage-widget-debug.cmd`: invokes the launcher with a visible troubleshooting console.
 - `scripts/reset-codex-usage-widget.ps1` and `scripts/reset-codex-usage-widget-debug.cmd`: start with `--reset-position`.
-- `scripts/install-windows.ps1`: installs `codex-cli-usage` via `uv`, checks Codex JSON access, and non-destructively checks/smoke-tests Google's official `agy` CLI when available.
+- `scripts/install-windows.ps1`: installs `codex-cli-usage`, provisions the widget `.venv` with tray dependencies via `uv`, checks Codex JSON access, and non-destructively checks/smoke-tests Google's official `agy` CLI when available.
 - `scripts/build-exe.ps1`: invokes PyInstaller through `uvx`.
 - `scripts/dependency-versions.ps1`: shared exact pins for `codex-cli-usage` and PyInstaller.
 - `tests/test_codex_usage_widget.py` and `tests/test_packaging_scripts.py`: focused automated coverage for runtime and workflow assumptions.
@@ -83,7 +83,7 @@ copy exception messages or usage payloads.
 
 ## Key design decisions and constraints
 
-- Standard-library Python keeps the widget lightweight; `codex-cli-usage` and `agy` are external data sources rather than vendored code.
+- The Windows tray menu uses `pystray` and Pillow; `codex-cli-usage` and `agy` are external data sources rather than vendored code.
 - Tkinter updates remain on the GUI thread; dual-provider usage retrieval runs in a daemon worker thread with concurrent per-provider futures.
 - Windows APIs are accessed through `ctypes`; non-Windows execution has limited fallback behavior and is not the primary target.
 - Geometry is persisted separately from source and ignored by Git because it is machine/user-specific.

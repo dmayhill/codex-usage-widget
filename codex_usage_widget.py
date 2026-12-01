@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 REFRESH_SECONDS = 5 * 60
 REFRESH_RETRY_SECONDS = 3
 VISIBILITY_CHECK_MS = 250
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.1"
 VERSION_LABEL_TEXT = f"v {APP_VERSION}"
 # Microsoft Store apps' foreground processes are not always observable.
 # TARGET_WINDOW_TITLE_PATTERNS provides the constrained fallback needed for them.
@@ -1257,6 +1257,8 @@ class UsageWidget:
         self.antigravity_plan_timer = None
         self.antigravity_plan_stop = threading.Event()
         self.settings_window = None
+        self.tray_icon = None
+        self.relaunch_requested = False
         self.refresh_interval_var = None
         self.settings_preview_labels = {}
         self.settings_preview_rows = {}
@@ -1978,10 +1980,92 @@ class UsageWidget:
         self.root.geometry(f"{self.width}x{self.height}+{geometry['x']}+{geometry['y']}")
         save_state(state_with_geometry(load_state(), geometry, include_last_good=True))
 
+    def show_and_focus(self, recenter=False):
+        self.hidden_until = 0
+        self.hidden_for_hover = False
+        if recenter:
+            self.reset_position()
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.update_idletasks()
+        if user32 is not None:
+            try:
+                hwnd = self.root.winfo_id()
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            except Exception as exc:
+                write_diagnostic("tray_focus", exc)
+        try:
+            self.root.focus_force()
+        except TclError:
+            pass
+
+    def start_tray_icon(self):
+        try:
+            import pystray
+            from pystray._util import win32 as pystray_win32
+            from PIL import Image, ImageDraw
+        except ImportError as exc:
+            write_diagnostic("tray_import", exc)
+            return
+
+        change_message_filter = pystray_win32.ChangeWindowMessageFilterEx
+
+        def tolerate_taskbar_filter_denial(hwnd, message, action, change_filter):
+            try:
+                return change_message_filter(hwnd, message, action, change_filter)
+            except OSError as exc:
+                # This notification only lets the icon recover after Explorer restarts.
+                # Windows can deny it in restricted processes; initial icon creation still works.
+                if message == pystray_win32.WM_TASKBARCREATED and getattr(exc, "winerror", None) == 5:
+                    return True
+                raise
+
+        pystray_win32.ChangeWindowMessageFilterEx = tolerate_taskbar_filter_denial
+
+        image = Image.new("RGBA", (64, 64), (32, 33, 36, 255))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((5, 5, 59, 59), radius=12, fill=(44, 42, 45, 255), outline=(96, 165, 250, 255), width=3)
+        draw.rectangle((16, 37, 24, 48), fill=(74, 222, 128, 255))
+        draw.rectangle((28, 27, 36, 48), fill=(74, 222, 128, 255))
+        draw.rectangle((40, 17, 48, 48), fill=(74, 222, 128, 255))
+
+        def queue(action):
+            try:
+                self.root.after(0, action)
+            except TclError:
+                pass
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Show and focus", lambda _icon, _item: queue(self.show_and_focus)),
+            pystray.MenuItem("Re-center and focus", lambda _icon, _item: queue(lambda: self.show_and_focus(recenter=True))),
+            pystray.MenuItem("Relaunch", lambda _icon, _item: queue(self.relaunch)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit", lambda _icon, _item: queue(self.close)),
+        )
+        self.tray_icon = pystray.Icon("CodexUsageWidget", image, "Codex Usage Widget", menu)
+        try:
+            self.tray_icon.run_detached()
+        except Exception as exc:
+            self.tray_icon = None
+            write_diagnostic("tray_start", exc)
+
+    def relaunch(self):
+        self.relaunch_requested = True
+        self.close()
+
     def close(self):
         if self.closing:
             return
         self.closing = True
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception as exc:
+                write_diagnostic("tray_stop", exc)
+            self.tray_icon = None
         self.antigravity_plan_stop.set()
         if self.settings_window is not None:
             try:
@@ -2251,6 +2335,7 @@ class UsageWidget:
         )
 
     def run(self):
+        self.start_tray_icon()
         self.schedule_refresh()
         self.schedule_antigravity_plan_check()
         self.update_visibility()
@@ -2279,6 +2364,8 @@ def main(argv=None):
         widget.run()
     finally:
         instance_lock.release()
+    if getattr(widget, "relaunch_requested", False):
+        subprocess.Popen([sys.executable, *sys.argv], close_fds=True)
 
 
 if __name__ == "__main__":

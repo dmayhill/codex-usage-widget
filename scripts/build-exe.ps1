@@ -15,13 +15,13 @@ $PyInstallerRequirement = "pyinstaller==$PyInstallerVersion"
 
 if (Get-Command uvx -ErrorAction SilentlyContinue) {
     $Runner = (Get-Command uvx).Source
-    $RunnerArguments = @("--from", $PyInstallerRequirement, "pyinstaller")
+    $RunnerArguments = @("--from", $PyInstallerRequirement, "--with", "Pillow>=10.0", "--with", "pystray>=0.19.5", "pyinstaller")
 } elseif (Get-Command uv -ErrorAction SilentlyContinue) {
     $Runner = (Get-Command uv).Source
-    $RunnerArguments = @("tool", "run", "--from", $PyInstallerRequirement, "pyinstaller")
+    $RunnerArguments = @("tool", "run", "--from", $PyInstallerRequirement, "--with", "Pillow>=10.0", "--with", "pystray>=0.19.5", "pyinstaller")
 } elseif (Test-Path -LiteralPath $Uv) {
     $Runner = $Uv
-    $RunnerArguments = @("tool", "run", "--from", $PyInstallerRequirement, "pyinstaller")
+    $RunnerArguments = @("tool", "run", "--from", $PyInstallerRequirement, "--with", "Pillow>=10.0", "--with", "pystray>=0.19.5", "pyinstaller")
 } else {
     Write-Host "uv is required but was not found. Install it manually, then rerun this script:"
     Write-Host "  https://docs.astral.sh/uv/getting-started/installation/"
@@ -31,7 +31,7 @@ if (Get-Command uvx -ErrorAction SilentlyContinue) {
     exit 1
 }
 
-& $Runner @RunnerArguments --noconfirm --onefile --windowed --name CodexUsageWidget --add-data "$ChangeLog;docs" $Entry
+& $Runner @RunnerArguments --noconfirm --onefile --windowed --name CodexUsageWidget --hidden-import pystray._win32 --add-data "$ChangeLog;docs" $Entry
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller $PyInstallerVersion build failed."
 }

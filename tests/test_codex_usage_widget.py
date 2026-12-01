@@ -22,7 +22,7 @@ class VersionContractTests(unittest.TestCase):
 
     def test_version_label_text_is_exact_and_derived_from_runtime_version(self):
         self.assertEqual(widget.VERSION_LABEL_TEXT, f"v {widget.APP_VERSION}")
-        self.assertEqual(widget.VERSION_LABEL_TEXT, "v 1.1.1")
+        self.assertEqual(widget.VERSION_LABEL_TEXT, "v 1.2.1")
 
 
 class StatePersistenceTests(unittest.TestCase):

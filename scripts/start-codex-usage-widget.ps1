@@ -55,6 +55,19 @@ foreach ($Candidate in $PythonCandidates) {
     try {
         $Tried.Add($Candidate)
         $Command = Get-Command $Candidate -ErrorAction Stop
+        $ProbeExecutable = $Command.Source
+        if ([IO.Path]::GetFileName($ProbeExecutable) -ieq "pythonw.exe") {
+            $ProbeExecutable = Join-Path (Split-Path -Parent $ProbeExecutable) "python.exe"
+        }
+        if (-not (Test-Path -LiteralPath $ProbeExecutable)) {
+            $Tried.Add("$Candidate (matching python.exe not found for dependency check)")
+            continue
+        }
+        & $ProbeExecutable -c "import pystray; from PIL import Image, ImageDraw" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            $Tried.Add("$Candidate (Pillow/pystray unavailable)")
+            continue
+        }
         $WidgetArgs = @($Widget)
         if ($ResetPosition) {
             $WidgetArgs += "--reset-position"
