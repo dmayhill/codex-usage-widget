@@ -2,7 +2,7 @@
 
 A small Windows widget that keeps Codex and Antigravity usage visible while you work.
 
-The widget displays its current version, `v 1.1.1`, in small, muted text
+The widget displays its current version, `v 1.2.1`, in small, muted text
 immediately to the left of the `x` close button.
 
 It shows a stacked, color-coded dual-provider layout with **Codex** (green accent, `#4ade80`) on top and **Antigravity** (blue accent, `#60a5fa`) below, displaying remaining usage for:
@@ -30,7 +30,7 @@ No screenshot is bundled yet. The widget is a compact dark panel with stacked Co
 - [`codex-cli-usage`](https://github.com/wakamex/codex-cli-usage)
 - **For Antigravity tracking (optional for Codex-only use):** Google's official [`agy` CLI](https://antigravity.google/docs/cli/reference.md)
 
-The widget itself uses only the Python standard library. `codex-cli-usage` and `agy` are used as the external usage data sources.
+The widget uses Tkinter, Pillow, and pystray for its window and Windows notification-area menu. `codex-cli-usage` and `agy` are used as the external usage data sources.
 
 ## Install
 
@@ -46,7 +46,7 @@ That script installs the pinned `codex-cli-usage` version (`0.1.7`) via `uv`, ch
 - If `agy` is found (on `PATH` or `%LOCALAPPDATA%\agy\bin\agy.exe`), it runs `agy -p /usage --output-format json` as a smoke check (reminding you to run `agy` to sign in if usage data is not ready).
 - If `agy` is missing, it prints the official Antigravity CLI documentation link (`https://antigravity.google/docs/cli/reference.md`) and warns cleanly without downloading or executing a remote script or failing Codex setup.
 
-You can also install and verify the dependencies manually:
+You can also install and verify the usage dependency manually:
 
 ```powershell
 winget install --id=astral-sh.uv -e
@@ -85,6 +85,8 @@ Reset-and-recenter launcher, useful if the widget gets remembered off-screen aft
 ```
 
 The `.vbs` launcher starts the PowerShell launcher hidden, which avoids a startup console flash. The `-debug.cmd` launchers intentionally leave a visible console available when troubleshooting. Quiet mode only uses `pythonw.exe`; it does not fall back to console-subsystem Python, so a missing GUI Python runtime fails quietly instead of flashing a command window.
+
+The widget adds a notification-area icon with commands to show and focus it, re-center it on the screen and bring it forward, relaunch it, or quit. The application’s named mutex prevents a second copy from starting; the launcher does not terminate arbitrary Python processes, which could interrupt unrelated work or race another launch.
 
 The widget uses a named single-instance mutex, so repeated starts do not create duplicate widgets. The launcher selects a
 Python runtime and starts the widget from the repository root.

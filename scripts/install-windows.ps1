@@ -36,6 +36,19 @@ if ($LASTEXITCODE -ne 0) {
     throw "Could not install codex-cli-usage==$CodexCliUsageVersion."
 }
 
+$Venv = Join-Path $Root ".venv"
+$VenvPython = Join-Path $Venv "Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $VenvPython)) {
+    & $UvCommand venv --python 3.12 $Venv
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not create the widget Python environment at $Venv."
+    }
+}
+& $UvCommand pip install --python $VenvPython "Pillow>=10.0" "pystray>=0.19.5"
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not install the widget tray dependencies."
+}
+
 Write-Host ""
 Write-Host "Checking codex-cli-usage..."
 if (Command-Exists "codex-cli-usage") {
